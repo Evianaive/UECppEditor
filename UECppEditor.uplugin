@@ -1,0 +1,32 @@
+{
+  "FileVersion": 3,
+  "Version": 1,
+  "VersionName": "0.1.0",
+  "FriendlyName": "C++ Editor",
+  "Description": "A reusable Slate C++ editor with an external clice language server.",
+  "Category": "Programming",
+  "EnabledByDefault": false,
+  "CanContainContent": false,
+  "IsBetaVersion": true,
+  "SupportedTargetPlatforms": ["Win64"],
+  "SupportedPrograms": ["UECppEditorApp"],
+  "Modules": [
+    {
+      "Name": "CppEditorCore",
+      "Type": "RuntimeAndProgram",
+      "LoadingPhase": "Default",
+      "TargetAllowList": ["Editor", "Program"]
+    },
+    {
+      "Name": "CppEditorSlate",
+      "Type": "RuntimeAndProgram",
+      "LoadingPhase": "Default",
+      "TargetAllowList": ["Editor", "Program"]
+    },
+    {
+      "Name": "CppEditorEditor",
+      "Type": "EditorNoCommandlet",
+      "LoadingPhase": "PostEngineInit"
+    }
+  ]
+}

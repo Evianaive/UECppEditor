@@ -1,0 +1,83 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Types/SlateEnums.h"
+#include "Widgets/SCompoundWidget.h"
+
+class ITableRow;
+class SBox;
+class SEditableTextBox;
+class SMultiLineEditableText;
+class STableViewBase;
+struct FCliceCompletion;
+struct FCliceDiagnostic;
+struct FTextLocation;
+template <typename ItemType> class SListView;
+
+/** A single-document C++ editor view for an Editor tab or a standalone Slate application. */
+class CPPEDITORSLATE_API SCppEditor : public SCompoundWidget
+{
+public:
+    SLATE_BEGIN_ARGS(SCppEditor) {}
+        SLATE_ARGUMENT(FString, WorkspaceRoot)
+        SLATE_ARGUMENT(FString, CliceExecutable)
+        SLATE_ARGUMENT(FString, InitialFile)
+    SLATE_END_ARGS()
+
+    SCppEditor();
+    ~SCppEditor() override;
+
+    void Construct(const FArguments& InArgs);
+
+    bool OpenFile(const FString& Path);
+    bool SaveDocument();
+    bool HasUnsavedChanges() const;
+    bool ConfirmClose();
+
+private:
+    struct FState;
+    TUniquePtr<FState> State;
+
+    TSharedPtr<SEditableTextBox> FileInput;
+    TSharedPtr<SEditableTextBox> WorkspaceInput;
+    TSharedPtr<SEditableTextBox> ExecutableInput;
+    TSharedPtr<SBox> CodeArea;
+    TSharedPtr<SMultiLineEditableText> CodeText;
+    TSharedPtr<SListView<TSharedPtr<FCliceDiagnostic>>> DiagnosticList;
+    TSharedPtr<SListView<TSharedPtr<FCliceCompletion>>> CompletionList;
+
+    TSharedRef<SWidget> BuildToolbar(const FArguments& InArgs);
+    TSharedRef<SWidget> BuildCodeArea();
+    TSharedRef<SWidget> BuildDiagnostics();
+    TSharedRef<SWidget> BuildCompletions();
+    FString GetWorkspacePath() const;
+    void ShowDocument();
+    void FlushChanges();
+    void RequestCompletion();
+    void ClearCompletions();
+    void ClearDiagnostics();
+    void OnCodeChanged(const FText& Text);
+    void OnCursorMoved(const FTextLocation& Location);
+    void OnFileCommitted(const FText& Text, ETextCommit::Type CommitType);
+    void OnServerStatus(const FString& Status);
+    void OnDiagnostics(const TArray<FCliceDiagnostic>& Diagnostics);
+    void OnCompletions(const TArray<FCliceCompletion>& Completions);
+    EActiveTimerReturnType TickLanguageServer(double CurrentTime, float DeltaTime);
+    FReply OnCodeKeyDown(const FGeometry& Geometry, const FKeyEvent& Event);
+    FReply OnOpenClicked();
+    FReply OnSaveClicked();
+    FReply OnReloadClicked();
+    FReply OnConnectClicked();
+    FReply OnDisconnectClicked();
+    FReply OnCompletionClicked();
+    FReply JumpToDiagnostic(TSharedPtr<FCliceDiagnostic> Diagnostic);
+    FReply ApplyCompletion(TSharedPtr<FCliceCompletion> Completion);
+    FText GetDocumentStatus() const;
+    FText GetServerStatus() const;
+    bool HasDocument() const;
+    bool CanRequestCompletion() const;
+    EVisibility GetDiagnosticVisibility() const;
+    EVisibility GetCompletionVisibility() const;
+    TSharedRef<ITableRow> GenerateDiagnosticRow(TSharedPtr<FCliceDiagnostic> Item, const TSharedRef<STableViewBase>& Owner);
+    TSharedRef<ITableRow> GenerateCompletionRow(TSharedPtr<FCliceCompletion> Item, const TSharedRef<STableViewBase>& Owner);
+};

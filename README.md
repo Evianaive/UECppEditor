@@ -1,2 +1,97 @@
 # UECppEditor
+
 A Cpp Editor in Unreal Engine Based on Clice and LLVM
+
+UE 5.9 的独立 Win64 C++ 编辑器插件。UE Editor 标签页和独立 Slate Program 使用同一个 `SCppEditor`。插件可编辑 UTF-8 源文件、保护未保存修改，接入 clice 后提供未保存内容的诊断、诊断跳转和 `Ctrl+Space` 补全。当前版本覆盖单个文件缓冲区，语义高亮尚未接入。
+
+| 模块 | 职责 |
+| --- | --- |
+| `CppEditorCore` | `FCppEditorDocument` 管理文件缓冲区和保存。 `FCliceClient` 通过 stdio LSP 界面启动和调用外部 `clice.exe`。 |
+| `CppEditorSlate` | `SCppEditor` 提供共享 Slate 控件，可放进其他 UE Slate UI。 |
+| `CppEditorEditor` | 在 UE Editor 的 **Window → C++ Editor** 注册标签页。 |
+| `UECppEditorApp` | Win64 `TargetType.Program`，使用同一个 Slate 控件和 StandaloneRenderer。 |
+
+编辑器模块独立于 UE 的 `CodeEditor` 插件。clice 使用自己的工作进程及 Clang 分析缓存，UBT 仍负责解释 `.Build.cs` 和 `.Target.cs`、生成项目构建上下文。两个宿主都可以在 UI 中输入 workspace 和 `clice.exe` 路径。clice 使用所选工程的编译数据库，并将打开文件的未保存文本放在 LSP 文档会话中。 [clice 启动方式](https://docs.clice.io/clice/cli/overview) · [LSP 规范](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/)
+
+## 在 UE Editor 中使用
+
+1. 准备一个 UE 5.9 Win64 C++ 工程和对应的 Visual Studio 2022 C++ 工具链。将本仓库放到工程的 `Plugins/UECppEditor`，使 `UECppEditor.uplugin` 位于该目录的根部。
+2. 在工程的 `.uproject` 的 `Plugins` 数组内加入 `{ "Name": "UECppEditor", "Enabled": true }`。将下方变量改为自己的路径和 Editor target 名称，再构建并打开工程。
+3. 从 **Window → C++ Editor** 打开标签页。在 **Source file path** 输入现有的 UTF-8 `.cpp` 或 `.h` 路径，点击 **Open**。相对路径从 **Workspace directory** 解析。用 **Save** 或 `Ctrl+S` 保存，用 **Reload** 从磁盘重新读取。
+
+```powershell
+$engine = 'D:\Path\To\UE_5.9'
+$uproject = 'D:\Path\To\MyProject.uproject'
+$editorTarget = 'MyProjectEditor'
+& "$engine\Engine\Build\BatchFiles\Build.bat" $editorTarget Win64 Development `
+    "-Project=$uproject" -MaxParallelActions=4 -WaitMutex
+if ($LASTEXITCODE -eq 0) {
+    & "$engine\Engine\Binaries\Win64\UnrealEditor.exe" $uproject
+}
+```
+
+### 接通诊断和补全
+
+1. 解压完整的 [clice Win64 发布包](https://github.com/clice-io/clice/releases/tag/v1.0.0)，保留可执行文件旁的 Clang 资源目录。
+2. 按下节为当前 Editor target 导出 `compile_commands.json`。在标签页把 **Workspace directory** 设为编译数据库所在的工程目录，把 **clice executable path** 设为解压出的 `bin\clice.exe`，点击 **Connect**。
+3. 打开编译数据库中的一个 `.cpp`。修改后可在保存前查看诊断，点击诊断可跳到相应位置。输入 C++ 标识符的前缀后按 `Ctrl+Space` 或点击 **Complete**，再从列表选择补全。
+
+两个宿主都接受 `-Workspace="..."`、`-Clice="..."` 和 `-File="..."`。传入 clice 路径会在控件打开时连接服务器。普通文件打开和保存可以独立使用。
+
+## Windows 编译数据库
+
+`compile_commands.json` 是跨平台的 JSON 格式，Windows 可以用 MSVC 的 `cl.exe` 和 `@file.rsp`。UE 5.9 的 UBT 有 `GenerateClangDatabase` 模式。可按每个工程、Editor target 和配置独立导出。该模式关闭目标 C++ 的 Unity/PCH，保留项目定义、包含目录和 UHT 生成头路径。实现位于引擎的 `Engine/Source/Programs/UnrealBuildTool/Modes/GenerateClangDatabase.cs`。 [Clang JSON 格式](https://clang.llvm.org/docs/JSONCompilationDatabase.html)
+
+构建环境就绪时可用下列命令导出。将项目路径和 Editor target 换成要编辑的工程。
+
+```powershell
+$engine = 'D:\Path\To\UE_5.9'
+$uproject = 'D:\Path\To\MyProject.uproject'
+$editorTarget = 'MyProjectEditor'
+$ubt = Join-Path $engine 'Engine\Binaries\DotNET\UnrealBuildTool\UnrealBuildTool.exe'
+$output = Split-Path -Parent $uproject
+& $ubt -Mode=GenerateClangDatabase $editorTarget Win64 Development `
+    "-Project=$uproject" "-OutputDir=$output" -Compiler=VisualStudio2022 `
+    -NoExecCodeGenActions -MaxParallelActions=4
+```
+
+`-NoExecCodeGenActions` 只关掉导出模式的后置代码生成动作。UBT 求值目标仍可能编译 C# 构建规则并运行 UHT。也可以从同一 target 已有的 UBT 响应文件构造小型分析数据库。生成的 `compile_commands.json` 和其中的绝对路径应对应实际工程和引擎版本。
+
+## 独立 Program
+
+`UECppEditorApp` 是独立的 Win64 Slate Program target，需要 UE 5.9 源码版来构建。Launcher 的 Installed Build 会拒绝此 target 的 `TargetBuildEnvironment.Unique`。Program 对 `Engine` 和 `UnrealEd` 模块无依赖。以下命令从仓库根目录运行。 [UBT 目标规则](https://dev.epicgames.com/documentation/unreal-engine/unreal-engine-build-tool-target-reference)
+
+```powershell
+$sourceEngine = 'D:\Path\To\UE5.9-Source'
+$programRoot = (Resolve-Path '.\Programs\UECppEditorApp').Path
+$project = Join-Path $programRoot 'UECppEditorProgram.uproject'
+& "$sourceEngine\Engine\Build\BatchFiles\Build.bat" UECppEditorApp Win64 Development `
+    "-Project=$project" -MaxParallelActions=4 -WaitMutex
+if ($LASTEXITCODE -ne 0) { throw 'UECppEditorApp build failed.' }
+
+$receipt = Join-Path $programRoot 'Binaries\Win64\UECppEditorApp.target'
+$exe = & "$programRoot\Stage-Win64.ps1" -EngineRoot $sourceEngine `
+    -ReceiptPath $receipt -Destination 'D:\Path\To\NewPackageDirectory'
+& $exe '-Workspace=D:\Path\To\Project' '-Clice=D:\Tools\clice\bin\clice.exe' `
+    '-File=Source\MyProject\Private\MyActor.cpp'
+```
+
+打包目录保留 Program、插件描述符及收据列出的 Engine 资源。语义功能需要可运行的完整 clice 发行目录，包含它随包的 Clang 资源文件。编辑器的文档读写可以独立使用。
+
+## 嵌入自定义 Slate 界面
+
+在宿主模块的 `.Build.cs` 依赖中加入 `CppEditorSlate`，然后把控件放进 Slate 容器。三个参数均为 `FString`。
+
+```cpp
+#include "SCppEditor.h"
+
+SNew(SCppEditor)
+    .WorkspaceRoot(WorkspaceRoot)
+    .CliceExecutable(CliceExecutable)
+    .InitialFile(InitialFile)
+```
+
+## 当前验证
+
+- Win64 clice `1.0.0+g92d26ad` 用实际 UE 5.9 Actor 翻译单元验证了 LSP 握手、UTF-16 增量同步、未保存诊断和 `FString::Len()` 的补全文本编辑。输入复用了 UBT 响应文件和 UHT 头，分析夹具去掉了继承的 UnrealEd SharedPCH 强制包含。clice 生成了自己的分析 PCH，磁盘源文件内容保持一致。
+- 打包脚本已通过模拟 target receipt 检查。插件和 Program 完成源码及引擎接口核对，实际二进制构建、启动与打包未验证。

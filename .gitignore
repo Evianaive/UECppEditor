@@ -1,0 +1,7 @@
+Binaries/
+Intermediate/
+Saved/
+.vs/
+*.sln
+compile_commands.json
+.clice/

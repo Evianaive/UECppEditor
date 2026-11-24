@@ -1,0 +1,20 @@
+{
+    "FileVersion": 3,
+    "EngineAssociation": "",
+    "Description": "Standalone Slate host for UECppEditor",
+    "DisableEnginePluginsByDefault": true,
+    "AdditionalPluginDirectories": ["../.."],
+    "Modules": [
+        {
+            "Name": "UECppEditorApp",
+            "Type": "Program",
+            "ProgramAllowList": ["UECppEditorApp"]
+        }
+    ],
+    "Plugins": [
+        {
+            "Name": "UECppEditor",
+            "Enabled": true
+        }
+    ]
+}
