@@ -1,0 +1,726 @@
+#include "CppSyntaxMarshaller.h"
+
+#include "CppReflectionSpecifiers.h"
+#include "Containers/Set.h"
+#include "Containers/StringView.h"
+#include "Framework/Text/SlateTextLayout.h"
+#include "Framework/Text/SlateTextRun.h"
+#include "Layout/Geometry.h"
+#include "Misc/Char.h"
+
+namespace CppSyntax
+{
+enum class ESyntax : uint8
+{
+    Plain,
+    Keyword,
+    Directive,
+    LineComment,
+    BlockComment,
+    Literal,
+    Escape,
+    Number,
+    GlobalVariable,
+    LocalVariable,
+    Parameter,
+    Field,
+    StaticField,
+    GlobalFunction,
+    Method,
+    StaticMethod,
+    Class,
+    Struct,
+    Enum,
+    Enumerator,
+    Typedef,
+    Namespace,
+    TemplateParameter,
+    Macro,
+    MacroParameter,
+    OverloadedOperator,
+    Attribute,
+    Inactive,
+    Reflection,
+    Count
+};
+
+enum class EContext : uint8
+{
+    Code,
+    BlockComment,
+    SplicedComment,
+    QuotedLiteral,
+    RawLiteral
+};
+
+struct FToken
+{
+    int32 Begin;
+    int32 End;
+    ESyntax Syntax;
+};
+
+using FTokens = TArray<FToken, TInlineAllocator<32>>;
+
+enum EFontEmphasis : uint8
+{
+    Regular = 0,
+    Bold = 1,
+    Italic = 2,
+    BoldItalic = Bold | Italic
+};
+
+struct FSyntaxStyle
+{
+    uint32 Color;
+    uint8 Emphasis = Regular;
+};
+
+// Rider One_Dark.icls: C++ overrides first, editor defaults where the scheme has no C++ entry.
+constexpr FSyntaxStyle StyleSpecs[] {
+    {0xFFABB2BF},              // TEXT
+    {0xFFC678DD},              // OC.CPP_KEYWORD
+    {0xFF78C5DD},              // CPP_DIRECTIVE
+    {0xFF5C6370},              // DEFAULT_LINE_COMMENT
+    {0xFF9F9F9F, Bold},        // DEFAULT_BLOCK_COMMENT
+    {0xFF98C379},              // DEFAULT_STRING
+    {0xFF56B6C2},              // DEFAULT_VALID_STRING_ESCAPE
+    {0xFFD19A66},              // DEFAULT_NUMBER
+    {0xFFFF7B7B, BoldItalic},  // CPP_GLOBAL_VARIABLE_IDENTIFIER
+    {0xFFFF9F9F},              // CPP_LOCAL_VARIABLE_IDENTIFIER
+    {0xFFFF0000},              // CPP_PARAMETER_VARIABLE_IDENTIFIER
+    {0xFFE06C75},              // DEFAULT_INSTANCE_FIELD
+    {0xFFE06C75, Bold},        // CPP_STATIC_FIELD_IDENTIFIER
+    {0xFF61AFEF, BoldItalic},  // CPP_GLOBAL_FUNCTION_IDENTIFIER
+    {0xFF61AFEF},              // OC.METHOD_DECLARATION
+    {0xFF61AFEF, Bold},        // CPP_STATIC_MEMBER_FUNCTION_IDENTIFIER
+    {0xFFE5C07B},              // DEFAULT_CLASS_REFERENCE
+    {0xFFE5C07B, Bold},        // CPP_STRUCT_IDENTIFIER
+    {0xFF96FF95, Italic},      // CPP_ENUM_IDENTIFIER, skew differentiates the shared enum color
+    {0xFF96FF95},              // CPP_ENUM_ENUMERATOR_IDENTIFIER
+    {0xFFE5C07B, Italic},      // CPP_TYPEDEF_IDENTIFIER
+    {0xFFFFFFFF},              // DEFAULT_IDENTIFIER, fallback for namespace and module names
+    {0xFF69F68A, Bold},        // CPP_TEMPLATE_PARAMETER_IDENTIFIER
+    {0xFFA639FF, Bold},        // CPP_PREPROCESSOR_MACRO_IDENTIFIER
+    {0xFFA639FF},              // CPP_PREPROCESSOR_MACRO_PARAMETER_IDENTIFIER
+    {0xFF4F7AFF, Bold},        // CPP_OVERLOADED_OPERATOR_IDENTIFIER
+    {0xFFD19A66},              // DEFAULT_ATTRIBUTE
+    {0xFF5C6370},              // OC.CONDITIONALLY_NOT_COMPILED
+    {0xFF93A9A2, Italic}       // CPP_UE4_REFLECTION_SPECIFIER_IDENTIFIER
+};
+static_assert(UE_ARRAY_COUNT(StyleSpecs) == static_cast<int32>(ESyntax::Count));
+
+// Paint the original monospaced glyph twice for bold emphasis without widening its advance.
+class FCppEmphasizedRun final : public FSlateTextRun
+{
+public:
+    FCppEmphasizedRun(const FRunInfo& Info, const TSharedRef<const FString>& InText,
+        const FTextBlockStyle& InStyle, const FTextRange& InRange)
+        : FSlateTextRun(Info, InText, InStyle, InRange)
+    {
+    }
+
+    int32 OnPaint(const FPaintArgs& Args, const FTextArgs& TextArgs, const FGeometry& Geometry,
+        const FSlateRect& Clip, FSlateWindowElementList& Elements, int32 Layer,
+        const FWidgetStyle& WidgetStyle, bool bEnabled) const override
+    {
+        const FGeometry Offset = Geometry.MakeChild(FSlateRenderTransform(FVector2f(0.75f, 0.f)));
+        FSlateTextRun::OnPaint(Args, TextArgs, Offset, Clip, Elements, Layer, WidgetStyle, bEnabled);
+        return FSlateTextRun::OnPaint(Args, TextArgs, Geometry, Clip, Elements, Layer, WidgetStyle, bEnabled);
+    }
+
+    TSharedRef<IRun> Clone() const override
+    {
+        return MakeShared<FCppEmphasizedRun>(RunInfo, Text, Style, Range);
+    }
+};
+
+ESyntax ClassifySemanticToken(const FCliceSemanticToken& Token)
+{
+    const FString& Type = Token.Type;
+    if (Token.Modifiers.Contains(TEXT("inactive"))) return ESyntax::Inactive;
+    if (Type == TEXT("parameter")) return ESyntax::Parameter;
+    if (Type == TEXT("operator") && Token.Modifiers.Contains(TEXT("userDefined"))) return ESyntax::OverloadedOperator;
+    if (Type == TEXT("field") || (Type == TEXT("variable") && Token.Modifiers.Contains(TEXT("member"))))
+    {
+        return Token.Modifiers.Contains(TEXT("static")) ? ESyntax::StaticField : ESyntax::Field;
+    }
+    if (Type == TEXT("variable"))
+    {
+        if (Token.Modifiers.Contains(TEXT("local"))) return ESyntax::LocalVariable;
+        if (Token.Modifiers.Contains(TEXT("global"))) return ESyntax::GlobalVariable;
+    }
+    if (Type == TEXT("function")) return ESyntax::GlobalFunction;
+    if (Type == TEXT("method"))
+    {
+        return Token.Modifiers.Contains(TEXT("static")) ? ESyntax::StaticMethod : ESyntax::Method;
+    }
+    if (Type == TEXT("class") || Type == TEXT("interface") || Type == TEXT("constructor")) return ESyntax::Class;
+    if (Type == TEXT("struct") || Type == TEXT("union")) return ESyntax::Struct;
+    if (Type == TEXT("enum")) return ESyntax::Enum;
+    if (Type == TEXT("enumMember")) return ESyntax::Enumerator;
+    if (Type == TEXT("typeAlias")) return ESyntax::Typedef;
+    if (Type == TEXT("namespace") || Type == TEXT("module")) return ESyntax::Namespace;
+    if (Type == TEXT("templateParameter") || Type == TEXT("typeParameter") || Type == TEXT("concept")) return ESyntax::TemplateParameter;
+    if (Type == TEXT("macro")) return ESyntax::Macro;
+    if (Type == TEXT("macroParameter")) return ESyntax::MacroParameter;
+    if (Type == TEXT("attribute")) return ESyntax::Attribute;
+    return ESyntax::Plain;
+}
+
+struct FKeywordKeyFuncs : DefaultKeyFuncs<FStringView>
+{
+    static bool Matches(FStringView Left, FStringView Right)
+    {
+        return Left.Equals(Right, ESearchCase::CaseSensitive);
+    }
+};
+
+bool IsKeyword(FStringView Word)
+{
+    static const TSet<FStringView, FKeywordKeyFuncs> Keywords {
+        TEXT("alignas"), TEXT("alignof"), TEXT("and"), TEXT("and_eq"), TEXT("asm"), TEXT("auto"),
+        TEXT("bitand"), TEXT("bitor"), TEXT("bool"), TEXT("break"), TEXT("case"), TEXT("catch"),
+        TEXT("char"), TEXT("char8_t"), TEXT("char16_t"), TEXT("char32_t"), TEXT("class"), TEXT("compl"),
+        TEXT("concept"), TEXT("const"), TEXT("const_cast"), TEXT("consteval"), TEXT("constexpr"),
+        TEXT("constinit"), TEXT("continue"), TEXT("co_await"), TEXT("co_return"), TEXT("co_yield"),
+        TEXT("decltype"), TEXT("default"), TEXT("delete"), TEXT("do"), TEXT("double"), TEXT("dynamic_cast"),
+        TEXT("else"), TEXT("enum"), TEXT("explicit"), TEXT("export"), TEXT("extern"), TEXT("false"),
+        TEXT("float"), TEXT("for"), TEXT("friend"), TEXT("goto"), TEXT("if"), TEXT("inline"),
+        TEXT("int"), TEXT("long"), TEXT("mutable"), TEXT("namespace"), TEXT("new"), TEXT("noexcept"),
+        TEXT("not"), TEXT("not_eq"), TEXT("nullptr"), TEXT("operator"), TEXT("or"), TEXT("or_eq"),
+        TEXT("private"), TEXT("protected"), TEXT("public"), TEXT("register"), TEXT("reinterpret_cast"),
+        TEXT("requires"), TEXT("return"), TEXT("short"), TEXT("signed"), TEXT("sizeof"), TEXT("static"),
+        TEXT("static_assert"), TEXT("static_cast"), TEXT("struct"), TEXT("switch"), TEXT("template"),
+        TEXT("this"), TEXT("thread_local"), TEXT("throw"), TEXT("true"), TEXT("try"), TEXT("typedef"),
+        TEXT("typeid"), TEXT("typename"), TEXT("union"), TEXT("unsigned"), TEXT("using"), TEXT("virtual"),
+        TEXT("void"), TEXT("volatile"), TEXT("wchar_t"), TEXT("while"), TEXT("xor"), TEXT("xor_eq")
+    };
+    return Keywords.Contains(Word);
+}
+
+bool IsIdentifierStart(TCHAR Character)
+{
+    return FChar::IsAlpha(Character) || Character == TEXT('_') || Character >= 128;
+}
+
+bool IsIdentifierPart(TCHAR Character)
+{
+    return IsIdentifierStart(Character) || FChar::IsDigit(Character);
+}
+
+void AddToken(FTokens& Tokens, int32 Begin, int32 End, ESyntax Syntax)
+{
+    if (Begin < End)
+    {
+        if (!Tokens.IsEmpty() && Tokens.Last().End == Begin && Tokens.Last().Syntax == Syntax)
+        {
+            Tokens.Last().End = End;
+        }
+        else
+        {
+            Tokens.Add({Begin, End, Syntax});
+        }
+    }
+}
+
+bool IsQuote(TCHAR Character)
+{
+    return Character == TEXT('"') || Character == TEXT('\'');
+}
+
+int32 FindQuote(FStringView Text, int32 Begin, bool& bRaw)
+{
+    int32 Position = Begin;
+    if (Text.Mid(Position).StartsWith(TEXT("u8")))
+    {
+        Position += 2;
+    }
+    else if (Text[Position] == TEXT('u') || Text[Position] == TEXT('U') || Text[Position] == TEXT('L'))
+    {
+        ++Position;
+    }
+
+    bRaw = Position + 1 < Text.Len() && Text[Position] == TEXT('R') && Text[Position + 1] == TEXT('"');
+    if (bRaw)
+    {
+        return Position + 1;
+    }
+    return Position < Text.Len() && IsQuote(Text[Position]) ? Position : INDEX_NONE;
+}
+
+int32 FindRawBody(FStringView Line, int32 Begin)
+{
+    for (int32 Offset = Begin; Offset < Line.Len() && Offset - Begin <= 16; ++Offset)
+    {
+        const TCHAR Character = Line[Offset];
+        if (Character == TEXT('('))
+        {
+            return Offset;
+        }
+        if (Character < TEXT('!') || Character > TEXT('~') || Character == TEXT(')') || Character == TEXT('\\'))
+        {
+            break;
+        }
+    }
+    return INDEX_NONE;
+}
+
+int32 ReadEscape(FStringView Line, int32 AfterSlash)
+{
+    if (AfterSlash == Line.Len())
+    {
+        return AfterSlash;
+    }
+
+    int32 End = AfterSlash + 1;
+    const TCHAR Escape = Line[AfterSlash];
+    if (Escape == TEXT('x') || Escape == TEXT('u') || Escape == TEXT('U'))
+    {
+        const int32 ExtraDigits = Escape == TEXT('x') ? Line.Len() : (Escape == TEXT('u') ? 4 : 8);
+        const int32 Limit = End + FMath::Min(ExtraDigits, Line.Len() - End);
+        while (End < Limit && FChar::IsHexDigit(Line[End]))
+        {
+            ++End;
+        }
+    }
+    else if (Escape >= TEXT('0') && Escape <= TEXT('7'))
+    {
+        while (End - AfterSlash < 3 && End < Line.Len() && Line[End] >= TEXT('0') && Line[End] <= TEXT('7'))
+        {
+            ++End;
+        }
+    }
+    return End;
+}
+
+int32 ReadNumber(FStringView Line, int32 Begin)
+{
+    int32 End = Begin + 1;
+    while (End < Line.Len())
+    {
+        const TCHAR Character = Line[End];
+        const TCHAR Previous = Line[End - 1];
+        const bool bExponent = Previous == TEXT('e') || Previous == TEXT('E') || Previous == TEXT('p') || Previous == TEXT('P');
+        if (!IsIdentifierPart(Character) && Character != TEXT('.')
+            && !(Character == TEXT('\'') && End + 1 < Line.Len() && IsIdentifierPart(Line[End + 1]))
+            && !(bExponent && (Character == TEXT('+') || Character == TEXT('-'))))
+        {
+            break;
+        }
+        ++End;
+    }
+    return End;
+}
+
+class FCppLexer
+{
+public:
+    void ReadLine(FStringView Line, FTokens& Tokens);
+
+private:
+    int32 ReadCodeToken(FStringView Line, int32 Begin, bool& bCanStartDirective, bool& bDirective, FTokens& Tokens);
+
+    EContext Context = EContext::Code;
+    TCHAR ClosingQuote = 0;
+    FString RawEnd;
+    bool bContinuedDirective = false;
+};
+
+int32 FCppLexer::ReadCodeToken(FStringView Line, int32 Begin, bool& bCanStartDirective, bool& bDirective, FTokens& Tokens)
+{
+    const TCHAR Character = Line[Begin];
+    const TCHAR Next = Begin + 1 < Line.Len() ? Line[Begin + 1] : 0;
+    int32 End = Begin + 1;
+    ESyntax Syntax = ESyntax::Plain;
+
+    if (Character == TEXT('/') && (Next == TEXT('/') || Next == TEXT('*')))
+    {
+        Context = Next == TEXT('/') ? EContext::SplicedComment : EContext::BlockComment;
+        AddToken(Tokens, Begin, Begin + 2, Next == TEXT('/') ? ESyntax::LineComment : ESyntax::BlockComment);
+        return Begin + 2;
+    }
+    if (FChar::IsWhitespace(Character))
+    {
+        AddToken(Tokens, Begin, End, ESyntax::Plain);
+        return End;
+    }
+    const bool bStartsDirective = bCanStartDirective && Character == TEXT('#');
+    bCanStartDirective = false;
+    if (bStartsDirective)
+    {
+        bDirective = true;
+        while (End < Line.Len() && FChar::IsWhitespace(Line[End]))
+        {
+            ++End;
+        }
+        const int32 NameStart = End;
+        while (End < Line.Len() && IsIdentifierPart(Line[End]))
+        {
+            ++End;
+        }
+        AddToken(Tokens, Begin, End, ESyntax::Directive);
+
+        const FStringView Name = Line.Mid(NameStart, End - NameStart);
+        if (Name.Equals(TEXT("include")) || Name.Equals(TEXT("include_next")) || Name.Equals(TEXT("import")))
+        {
+            int32 HeaderStart = End;
+            while (HeaderStart < Line.Len() && FChar::IsWhitespace(Line[HeaderStart]))
+            {
+                ++HeaderStart;
+            }
+            if (HeaderStart < Line.Len() && Line[HeaderStart] == TEXT('<'))
+            {
+                const int32 Closing = Line.Find(TEXT(">"), HeaderStart + 1);
+                const int32 HeaderEnd = Closing == INDEX_NONE ? Line.Len() : Closing + 1;
+                AddToken(Tokens, End, HeaderStart, ESyntax::Plain);
+                AddToken(Tokens, HeaderStart, HeaderEnd, ESyntax::Literal);
+                return HeaderEnd;
+            }
+        }
+        return End;
+    }
+
+    bool bRaw = false;
+    const int32 Quote = FindQuote(Line, Begin, bRaw);
+    if (Quote != INDEX_NONE)
+    {
+        const int32 RawBody = bRaw ? FindRawBody(Line, Quote + 1) : INDEX_NONE;
+        if (RawBody != INDEX_NONE)
+        {
+            Context = EContext::RawLiteral;
+            RawEnd = TEXT(")") + FString(RawBody - Quote - 1, Line.GetData() + Quote + 1) + TEXT("\"");
+            AddToken(Tokens, Begin, RawBody + 1, ESyntax::Literal);
+            return RawBody + 1;
+        }
+        if (!bRaw)
+        {
+            Context = EContext::QuotedLiteral;
+            ClosingQuote = Line[Quote];
+            AddToken(Tokens, Begin, Quote + 1, ESyntax::Literal);
+            return Quote + 1;
+        }
+        // A raw string without a valid delimiter can be incomplete while typing.
+    }
+
+    if (IsIdentifierStart(Character))
+    {
+        while (End < Line.Len() && IsIdentifierPart(Line[End]))
+        {
+            ++End;
+        }
+        Syntax = IsKeyword(Line.Mid(Begin, End - Begin)) ? ESyntax::Keyword : ESyntax::Plain;
+    }
+    else if (FChar::IsDigit(Character) || (Character == TEXT('.') && FChar::IsDigit(Next)))
+    {
+        End = ReadNumber(Line, Begin);
+        Syntax = ESyntax::Number;
+    }
+    AddToken(Tokens, Begin, End, Syntax);
+    return End;
+}
+
+void FCppLexer::ReadLine(FStringView Line, FTokens& Tokens)
+{
+    bool bCanStartDirective = !bContinuedDirective && Context != EContext::RawLiteral && Context != EContext::QuotedLiteral;
+    bool bDirective = bContinuedDirective;
+    int32 Begin = 0;
+    while (Begin < Line.Len())
+    {
+        int32 End = Begin;
+        switch (Context)
+        {
+        case EContext::Code:
+            End = ReadCodeToken(Line, Begin, bCanStartDirective, bDirective, Tokens);
+            break;
+        case EContext::BlockComment:
+        {
+            const int32 Closing = Line.Find(TEXT("*/"), Begin);
+            End = Closing == INDEX_NONE ? Line.Len() : Closing + 2;
+            AddToken(Tokens, Begin, End, ESyntax::BlockComment);
+            if (Closing != INDEX_NONE)
+            {
+                Context = EContext::Code;
+            }
+            break;
+        }
+        case EContext::SplicedComment:
+            End = Line.Len();
+            AddToken(Tokens, Begin, End, ESyntax::LineComment);
+            break;
+        case EContext::QuotedLiteral:
+            if (Line[Begin] == TEXT('\\'))
+            {
+                End = ReadEscape(Line, Begin + 1);
+                AddToken(Tokens, Begin, End, ESyntax::Escape);
+            }
+            else
+            {
+                while (End < Line.Len() && Line[End] != TEXT('\\'))
+                {
+                    if (Line[End++] == ClosingQuote)
+                    {
+                        Context = EContext::Code;
+                        break;
+                    }
+                }
+                AddToken(Tokens, Begin, End, ESyntax::Literal);
+            }
+            break;
+        case EContext::RawLiteral:
+        {
+            const int32 Closing = Line.Find(FStringView(RawEnd), Begin);
+            End = Closing == INDEX_NONE ? Line.Len() : Closing + RawEnd.Len();
+            AddToken(Tokens, Begin, End, ESyntax::Literal);
+            if (Closing != INDEX_NONE)
+            {
+                Context = EContext::Code;
+            }
+            break;
+        }
+        }
+        Begin = End;
+    }
+
+    const bool bSpliced = !Line.IsEmpty() && Line[Line.Len() - 1] == TEXT('\\');
+    if (!bSpliced && (Context == EContext::QuotedLiteral || Context == EContext::SplicedComment))
+    {
+        Context = EContext::Code;
+    }
+    bContinuedDirective = bDirective && bSpliced;
+}
+
+void ApplyOverlay(FTokens& Tokens, const FTokens& Overlay)
+{
+    if (Overlay.IsEmpty())
+    {
+        return;
+    }
+
+    FTokens Merged;
+    int32 OverlayIndex = 0;
+    for (const FToken& Base : Tokens)
+    {
+        int32 Begin = Base.Begin;
+        while (Begin < Base.End && OverlayIndex < Overlay.Num())
+        {
+            const FToken& Top = Overlay[OverlayIndex];
+            if (Top.Begin >= Base.End)
+            {
+                break;
+            }
+            if (Top.End <= Begin)
+            {
+                ++OverlayIndex;
+                continue;
+            }
+            const int32 Start = FMath::Max(Begin, Top.Begin);
+            const int32 End = FMath::Min(Base.End, Top.End);
+            AddToken(Merged, Begin, Start, Base.Syntax);
+            AddToken(Merged, Start, End, Top.Syntax);
+            Begin = End;
+        }
+        AddToken(Merged, Begin, Base.End, Base.Syntax);
+    }
+    Tokens = MoveTemp(Merged);
+}
+
+void CollectLineRanges(const TArray<FTextRange>& Ranges, const FTextRange& LineRange,
+    int32& Index, ESyntax Syntax, FTokens& Tokens)
+{
+    Tokens.Reset();
+    while (Index < Ranges.Num() && Ranges[Index].BeginIndex < LineRange.EndIndex)
+    {
+        const FTextRange& Range = Ranges[Index++];
+        if (Range.BeginIndex >= LineRange.BeginIndex && Range.EndIndex <= LineRange.EndIndex)
+        {
+            AddToken(Tokens, Range.BeginIndex - LineRange.BeginIndex, Range.EndIndex - LineRange.BeginIndex, Syntax);
+        }
+    }
+}
+
+void MaskInactiveMacroArguments(FTokens& Inactive, TArrayView<const FTextRange> ActiveArguments,
+    const FTextRange& Line, int32& ArgumentIndex)
+{
+    if (Inactive.IsEmpty() || ArgumentIndex >= ActiveArguments.Num())
+    {
+        return;
+    }
+
+    FTokens Filtered;
+    for (const FToken& Token : Inactive)
+    {
+        int32 Begin = Line.BeginIndex + Token.Begin;
+        const int32 End = Line.BeginIndex + Token.End;
+        while (ArgumentIndex < ActiveArguments.Num())
+        {
+            const FTextRange& Arguments = ActiveArguments[ArgumentIndex];
+            if (Arguments.EndIndex <= Begin)
+            {
+                ++ArgumentIndex;
+                continue;
+            }
+            if (Arguments.BeginIndex >= End)
+            {
+                break;
+            }
+            AddToken(Filtered, Begin - Line.BeginIndex, Arguments.BeginIndex - Line.BeginIndex, ESyntax::Inactive);
+            Begin = FMath::Max(Begin, Arguments.EndIndex);
+            if (Begin >= End)
+            {
+                break;
+            }
+        }
+        AddToken(Filtered, Begin - Line.BeginIndex, End - Line.BeginIndex, ESyntax::Inactive);
+    }
+    Inactive = MoveTemp(Filtered);
+}
+
+bool IsSameSource(FStringView LayoutText, FStringView NormalizedText)
+{
+    int32 Offset = 0;
+    for (int32 Index = 0; Index < LayoutText.Len(); ++Index)
+    {
+        TCHAR Character = LayoutText[Index];
+        if (Character == TEXT('\r'))
+        {
+            if (Index + 1 < LayoutText.Len() && LayoutText[Index + 1] == TEXT('\n'))
+            {
+                ++Index;
+            }
+            Character = TEXT('\n');
+        }
+        if (Offset == NormalizedText.Len() || NormalizedText[Offset++] != Character)
+        {
+            return false;
+        }
+    }
+    return Offset == NormalizedText.Len();
+}
+}
+
+bool FCppSyntaxMarshaller::SetSemanticTokens(const TArray<FCliceSemanticToken>& Tokens, const FString& Source)
+{
+    if (Tokens.IsEmpty() && SemanticTokens.IsEmpty())
+    {
+        return false;
+    }
+
+    SemanticTokens = Tokens;
+    SemanticTokens.StableSort([](const FCliceSemanticToken& Left, const FCliceSemanticToken& Right)
+    {
+        return Left.Line == Right.Line ? Left.Character < Right.Character : Left.Line < Right.Line;
+    });
+    SemanticSource = Tokens.IsEmpty() ? FString() : Source;
+    MakeDirty();
+    return true;
+}
+
+void FCppSyntaxMarshaller::SetText(const FString& SourceString, FTextLayout& TargetTextLayout)
+{
+    using namespace CppSyntax;
+
+    const FTextBlockStyle& DefaultStyle = static_cast<FSlateTextLayout&>(TargetTextLayout).GetDefaultTextStyle();
+    TArray<FTextBlockStyle, TInlineAllocator<UE_ARRAY_COUNT(StyleSpecs)>> Styles;
+    for (const FSyntaxStyle& Spec : StyleSpecs)
+    {
+        FTextBlockStyle& Style = Styles.Emplace_GetRef(DefaultStyle);
+        Style.SetColorAndOpacity(FLinearColor(FColor(Spec.Color)));
+        if (Spec.Emphasis & Italic)
+        {
+            Style.Font.SkewAmount = 0.17f;
+        }
+    }
+
+    TArray<FTextRange> LineRanges;
+    FTextRange::CalculateLineRangesFromString(SourceString, LineRanges);
+    TArray<FTextRange> ReflectionRanges;
+    TArray<FCppReflectionInvocation> Invocations;
+    FindReflectionSyntaxRanges(SourceString, ReflectionRanges, Invocations);
+    const bool bUseSemantics = !SemanticTokens.IsEmpty() && IsSameSource(SourceString, SemanticSource);
+
+    FCppLexer Lexer;
+    FTokens Tokens;
+    FTokens Overlay;
+    FTokens Macros;
+    FTokens Inactive;
+    TArray<FTextRange> ActiveArguments;
+    int32 SemanticIndex = 0;
+    int32 ReflectionIndex = 0;
+    int32 MacroIndex = 0;
+    int32 ArgumentIndex = 0;
+    TArray<FTextLayout::FNewLineData> Lines;
+    Lines.Reserve(LineRanges.Num());
+    for (int32 LineIndex = 0; LineIndex < LineRanges.Num(); ++LineIndex)
+    {
+        const FTextRange& LineRange = LineRanges[LineIndex];
+        TSharedRef<FString> Line = MakeShared<FString>(SourceString.Mid(LineRange.BeginIndex, LineRange.Len()));
+        Lexer.ReadLine(FStringView(*Line), Tokens);
+
+        Overlay.Reset();
+        Inactive.Reset();
+        while (bUseSemantics && SemanticIndex < SemanticTokens.Num() && SemanticTokens[SemanticIndex].Line <= LineIndex)
+        {
+            const FCliceSemanticToken& Token = SemanticTokens[SemanticIndex++];
+            if (Token.Line != LineIndex || Token.Character < 0 || Token.Character >= LineRange.Len() || Token.Length <= 0)
+            {
+                continue;
+            }
+            const ESyntax Syntax = ClassifySemanticToken(Token);
+            if (Syntax != ESyntax::Plain)
+            {
+                const int32 End = Token.Character + FMath::Min(Token.Length, LineRange.Len() - Token.Character);
+                AddToken(Syntax == ESyntax::Inactive ? Inactive : Overlay, Token.Character, End, Syntax);
+            }
+        }
+        Macros.Reset();
+        while (MacroIndex < Invocations.Num() && Invocations[MacroIndex].Name.BeginIndex < LineRange.EndIndex)
+        {
+            const FCppReflectionInvocation& Invocation = Invocations[MacroIndex++];
+            const int32 Begin = Invocation.Name.BeginIndex - LineRange.BeginIndex;
+            const int32 End = Invocation.Name.EndIndex - LineRange.BeginIndex;
+            AddToken(Macros, Begin, End, ESyntax::Macro);
+            // clice marks tokens dropped by macro expansion as inactive too. Only a confirmed
+            // active macro name lets its arguments keep their source-level styling.
+            if (Invocation.End > Invocation.Name.EndIndex && Overlay.ContainsByPredicate([Begin, End](const FToken& Token)
+            {
+                return Token.Syntax == ESyntax::Macro && Token.Begin <= Begin && Token.End >= End;
+            }))
+            {
+                ActiveArguments.Emplace(Invocation.Name.EndIndex, Invocation.End);
+            }
+        }
+        ApplyOverlay(Tokens, Overlay);
+        ApplyOverlay(Tokens, Macros);
+        CollectLineRanges(ReflectionRanges, LineRange, ReflectionIndex, ESyntax::Reflection, Overlay);
+        ApplyOverlay(Tokens, Overlay);
+        MaskInactiveMacroArguments(Inactive, ActiveArguments, LineRange, ArgumentIndex);
+        ApplyOverlay(Tokens, Inactive);
+
+        TArray<TSharedRef<IRun>> Runs;
+        if (Tokens.IsEmpty())
+        {
+            Runs.Add(FSlateTextRun::Create(FRunInfo(), Line, Styles[0]));
+        }
+        else
+        {
+            Runs.Reserve(Tokens.Num());
+            for (const FToken& Token : Tokens)
+            {
+                const int32 StyleIndex = static_cast<int32>(Token.Syntax);
+                const FTextRange Range(Token.Begin, Token.End);
+                if (StyleSpecs[StyleIndex].Emphasis & Bold)
+                {
+                    Runs.Add(MakeShared<FCppEmphasizedRun>(FRunInfo(), Line, Styles[StyleIndex], Range));
+                }
+                else
+                {
+                    Runs.Add(FSlateTextRun::Create(FRunInfo(), Line, Styles[StyleIndex], Range));
+                }
+            }
+        }
+        Lines.Emplace(MoveTemp(Line), MoveTemp(Runs));
+        Tokens.Reset();
+    }
+    TargetTextLayout.AddLines(Lines);
+}

@@ -2,7 +2,7 @@
 
 A Cpp Editor in Unreal Engine Based on Clice and LLVM
 
-UE 5.9 的独立 Win64 C++ 编辑器插件。UE Editor 标签页和独立 Slate Program 使用同一个 `SCppEditor`。插件可编辑 UTF-8 源文件、保护未保存修改，接入 clice 后提供未保存内容的诊断、诊断跳转和 `Ctrl+Space` 补全。当前版本覆盖单个文件缓冲区，语义高亮尚未接入。
+UE 5.9 的独立 Win64 C++ 编辑器插件。UE Editor 标签页和独立 Slate Program 使用同一个 `SCppEditor`。插件可编辑 UTF-8 源文件，提供行号、One Dark 高亮和工作区文件跳转。切换文件时会保留未保存的缓冲区。接入 clice 后提供语义高亮、定义和头文件跳转、自动补全，以及未保存内容的行内诊断。
 
 | 模块 | 职责 |
 | --- | --- |
@@ -30,13 +30,28 @@ if ($LASTEXITCODE -eq 0) {
 }
 ```
 
-### 接通诊断和补全
+### 编辑与导航
+
+| 操作 | 用法 |
+| --- | --- |
+| 快速打开文件 | `Ctrl+P`，按文件名或工作区相对路径搜索。方向键选择，`Enter` 打开。 |
+| 跳转定义或头文件 | 光标放在符号或 `#include` 路径上按 `F12`，也可按住 `Ctrl` 单击。 |
+| 导航历史 | `Alt+左方向键` 返回，`Alt+右方向键` 前进。 |
+| 代码补全 | 输入标识符或 `.`、`->`、`::` 等触发字符时，候选出现在光标附近。`Ctrl+Space` 可主动唤起。方向键选择，`Enter` 或 `Tab` 接受，`Esc` 关闭。 |
+| 查看诊断 | 悬停在波浪线或行号旁的标记上查看消息。底部 **Problems** 展开诊断列表，点击一项可以跳到对应位置。 |
+| 保存 | `Ctrl+S` 保存当前文件。关闭编辑器时可一次保存所有修改。 |
+
+### 接通 clice
 
 1. 解压完整的 [clice Win64 发布包](https://github.com/clice-io/clice/releases/tag/v1.0.0)，保留可执行文件旁的 Clang 资源目录。
 2. 按下节为当前 Editor target 导出 `compile_commands.json`。在标签页把 **Workspace directory** 设为编译数据库所在的工程目录，把 **clice executable path** 设为解压出的 `bin\clice.exe`，点击 **Connect**。
-3. 打开编译数据库中的一个 `.cpp`。修改后可在保存前查看诊断，点击诊断可跳到相应位置。输入 C++ 标识符的前缀后按 `Ctrl+Space` 或点击 **Complete**，再从列表选择补全。
+3. 打开编译数据库中的一个 `.cpp`，或者打开由该翻译单元包含的头文件。编辑时 clice 分析内存中尚未保存的内容。
 
 两个宿主都接受 `-Workspace="..."`、`-Clice="..."` 和 `-File="..."`。传入 clice 路径会在控件打开时连接服务器。普通文件打开和保存可以独立使用。
+
+### C++ 高亮
+
+打开文件就会着色关键字、注释、字面量和预处理指令。clice 返回语义信息后，可区分全局变量、局部变量和参数，区分普通成员、静态成员和函数，以及类型别名、枚举项、模板参数、宏参数、重载运算符等类别。`UCLASS`、`UFUNCTION`、`UPROPERTY` 等反射宏中的说明符有独立颜色。clice 分析尚未完成时，编辑区继续显示本地语法高亮。 [clice 的 C++ token 分类](https://docs.clice.io/clice/features/semantic-tokens)
 
 ## Windows 编译数据库
 

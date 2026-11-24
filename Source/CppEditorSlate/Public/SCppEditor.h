@@ -11,6 +11,10 @@ class SMultiLineEditableText;
 class STableViewBase;
 struct FCliceCompletion;
 struct FCliceDiagnostic;
+struct FCliceDocumentLink;
+struct FCliceLocation;
+struct FCliceSemanticToken;
+enum class ECliceCompletionTrigger : uint8;
 struct FTextLocation;
 template <typename ItemType> class SListView;
 
@@ -33,6 +37,7 @@ public:
     bool SaveDocument();
     bool HasUnsavedChanges() const;
     bool ConfirmClose();
+    FReply OnPreviewKeyDown(const FGeometry& Geometry, const FKeyEvent& Event) override;
 
 private:
     struct FState;
@@ -42,6 +47,7 @@ private:
     TSharedPtr<SEditableTextBox> WorkspaceInput;
     TSharedPtr<SEditableTextBox> ExecutableInput;
     TSharedPtr<SBox> CodeArea;
+    TSharedPtr<SWidget> CodeOverlay;
     TSharedPtr<SMultiLineEditableText> CodeText;
     TSharedPtr<SListView<TSharedPtr<FCliceDiagnostic>>> DiagnosticList;
     TSharedPtr<SListView<TSharedPtr<FCliceCompletion>>> CompletionList;
@@ -52,16 +58,26 @@ private:
     TSharedRef<SWidget> BuildCompletions();
     FString GetWorkspacePath() const;
     void ShowDocument();
+    bool NavigateTo(const FString& Path, int32 Line, int32 Column, bool bRecordHistory = true);
+    void NavigateHistory(bool bForward);
+    void FocusCode();
+    void ShowFilePicker();
+    void RequestDefinition(const FTextLocation& Location);
+    FReply OnCodeControlClick(const FGeometry& Geometry, const FPointerEvent& Event);
+    void OnDefinitions(const TArray<FCliceLocation>& Definitions);
+    void OnDocumentLinks(const TArray<FCliceDocumentLink>& Links);
     void FlushChanges();
-    void RequestCompletion();
+    void RequestCompletion(ECliceCompletionTrigger Trigger, const FString& TriggerCharacter);
     void ClearCompletions();
     void ClearDiagnostics();
+    void OnCharacterTyped(TCHAR Character);
     void OnCodeChanged(const FText& Text);
     void OnCursorMoved(const FTextLocation& Location);
     void OnFileCommitted(const FText& Text, ETextCommit::Type CommitType);
     void OnServerStatus(const FString& Status);
     void OnDiagnostics(const TArray<FCliceDiagnostic>& Diagnostics);
     void OnCompletions(const TArray<FCliceCompletion>& Completions);
+    void OnSemanticTokens(const TArray<FCliceSemanticToken>& Tokens);
     EActiveTimerReturnType TickLanguageServer(double CurrentTime, float DeltaTime);
     FReply OnCodeKeyDown(const FGeometry& Geometry, const FKeyEvent& Event);
     FReply OnOpenClicked();
@@ -69,13 +85,16 @@ private:
     FReply OnReloadClicked();
     FReply OnConnectClicked();
     FReply OnDisconnectClicked();
-    FReply OnCompletionClicked();
+    FReply ToggleProblems();
     FReply JumpToDiagnostic(TSharedPtr<FCliceDiagnostic> Diagnostic);
     FReply ApplyCompletion(TSharedPtr<FCliceCompletion> Completion);
     FText GetDocumentStatus() const;
     FText GetServerStatus() const;
+    FText GetProblemsText() const;
     bool HasDocument() const;
+    bool IsCurrentDocumentDirty() const;
     bool CanRequestCompletion() const;
+    FMargin GetCompletionPlacement() const;
     EVisibility GetDiagnosticVisibility() const;
     EVisibility GetCompletionVisibility() const;
     TSharedRef<ITableRow> GenerateDiagnosticRow(TSharedPtr<FCliceDiagnostic> Item, const TSharedRef<STableViewBase>& Owner);

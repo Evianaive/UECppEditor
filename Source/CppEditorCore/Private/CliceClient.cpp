@@ -1,4 +1,5 @@
 #include "CliceClient.h"
+#include "CliceSemanticTokens.h"
 
 #include "Containers/Queue.h"
 #include "Containers/StringConv.h"
@@ -11,6 +12,7 @@
 #include "HAL/RunnableThread.h"
 #include "HAL/UnrealMemory.h"
 #include "Logging/LogMacros.h"
+#include "Math/UnrealMathUtility.h"
 #include "Misc/Paths.h"
 #include "Policies/CondensedJsonPrintPolicy.h"
 #include "Serialization/JsonSerializer.h"
@@ -71,7 +73,21 @@ FString FromFileUri(const FString& Uri)
     {
         return {};
     }
-    const FString PathPart = Uri.Mid(7);
+    int32 PathEnd = Uri.Len();
+    int32 Separator = INDEX_NONE;
+    if (Uri.FindChar('?', Separator))
+    {
+        PathEnd = Separator;
+    }
+    if (Uri.FindChar('#', Separator))
+    {
+        PathEnd = FMath::Min(PathEnd, Separator);
+    }
+    FString PathPart = Uri.Mid(7, PathEnd - 7);
+    if (PathPart.StartsWith(TEXT("localhost/"), ESearchCase::IgnoreCase))
+    {
+        PathPart.RightChopInline(9, EAllowShrinking::No);
+    }
     const FTCHARToUTF8 Utf8(*PathPart, PathPart.Len());
     TArray<uint8> Bytes;
     Bytes.Reserve(Utf8.Length());
@@ -91,7 +107,7 @@ FString FromFileUri(const FString& Uri)
         }
         Bytes.Add(Byte);
     }
-    if (Bytes.IsEmpty())
+    if (Bytes.IsEmpty() || Bytes.Contains(uint8(0)))
     {
         return {};
     }
@@ -105,6 +121,7 @@ FString FromFileUri(const FString& Uri)
     {
         Path = TEXT("//") + Path;
     }
+    FPaths::NormalizeFilename(Path);
     return Path;
 }
 
@@ -112,6 +129,14 @@ TSharedPtr<FJsonObject> ObjectField(const FJsonObject& Object, const TCHAR* Fiel
 {
     const TSharedPtr<FJsonObject>* Value = nullptr;
     return Object.TryGetObjectField(Field, Value) ? *Value : nullptr;
+}
+
+bool HasProvider(const FJsonObject& Capabilities, const TCHAR* Field)
+{
+    const TSharedPtr<FJsonValue> Provider = Capabilities.TryGetField(Field);
+    bool bEnabled = false;
+    return Provider && (Provider->Type == EJson::Object
+        || (Provider->Type == EJson::Boolean && Provider->TryGetBool(bEnabled) && bEnabled));
 }
 
 TSharedRef<FJsonObject> Position(int32 Line, int32 Character)
@@ -159,6 +184,34 @@ bool TryReadRange(const FJsonObject& Range, FCliceRange& Result)
         && End->TryGetNumberField(TEXT("character"), Result.EndCharacter)
         && Result.Line >= 0 && Result.Character >= 0 && Result.EndCharacter >= 0
         && (Result.EndLine > Result.Line || (Result.EndLine == Result.Line && Result.EndCharacter >= Result.Character));
+}
+
+bool TryReadLocation(const FJsonObject& Object, FCliceLocation& Location)
+{
+    FString Uri;
+    if (Object.TryGetStringField(TEXT("targetUri"), Uri))
+    {
+        // LocationLink can describe a large target range and a more precise identifier range.
+        const TSharedPtr<FJsonObject> Selection = ObjectField(Object, TEXT("targetSelectionRange"));
+        if (!Selection || !TryReadRange(*Selection, Location.Range))
+        {
+            const TSharedPtr<FJsonObject> TargetRange = ObjectField(Object, TEXT("targetRange"));
+            if (!TargetRange || !TryReadRange(*TargetRange, Location.Range))
+            {
+                return false;
+            }
+        }
+    }
+    else
+    {
+        const TSharedPtr<FJsonObject> Range = ObjectField(Object, TEXT("range"));
+        if (!Object.TryGetStringField(TEXT("uri"), Uri) || !Range || !TryReadRange(*Range, Location.Range))
+        {
+            return false;
+        }
+    }
+    Location.Path = FromFileUri(Uri);
+    return !Location.Path.IsEmpty() && !FPaths::IsRelative(Location.Path);
 }
 
 FCliceCompletion ReadCompletion(const FJsonObject& Item, const TSharedPtr<FJsonObject>& Defaults)
@@ -280,7 +333,11 @@ public:
     void ChangeDocument(const FString& Text);
     void CloseDocument();
     void DocumentSaved();
-    bool RequestCompletion(int32 Line, int32 Character);
+    bool IsCompletionTriggerCharacter(const FString& Character) const;
+    bool RequestCompletion(int32 Line, int32 Character, ECliceCompletionTrigger Trigger, const FString& TriggerCharacter);
+    bool RequestDefinition(int32 Line, int32 Character);
+    bool SupportsDocumentLinks() const { return IsReady() && bSupportsDocumentLinks; }
+    bool RequestDocumentLinks();
 
 private:
     enum class EState
@@ -297,7 +354,9 @@ private:
     void Status(const FString& Message) { Owner.OnStatus.ExecuteIfBound(Message); }
     void ClearResults();
     void CancelRequest(int32& Id);
-    void ScheduleDiagnostics();
+    void CancelDocumentRequests();
+    void ScheduleAnalysis();
+    void RequestAnalysis();
     void AnnounceDocument();
     bool Send(const TSharedRef<FJsonObject>& Message);
     bool Notify(const TCHAR* Method, const TSharedPtr<FJsonObject>& Params = nullptr);
@@ -311,6 +370,9 @@ private:
     void PushDiagnostics(const FJsonObject& Params);
     void DeliverDiagnostics(const FJsonObject& Report, const TCHAR* Field);
     void Completions(const FJsonObject& Response);
+    void Definitions(const FJsonObject& Response);
+    void DocumentLinks(const FJsonObject& Response);
+    void SemanticTokens(const FJsonObject& Response);
     void ReadErrorPipe();
 
     FCliceClient& Owner;
@@ -328,6 +390,8 @@ private:
     FString DocumentPath;
     FString DocumentUri;
     FString DocumentText;
+    TArray<FString> CompletionTriggerCharacters;
+    FCliceSemanticTokensLegend SemanticLegend;
     int32 DocumentVersion = 0;
     int32 ExpectedBodyBytes = INDEX_NONE;
     int32 SyncKind = 0;
@@ -336,13 +400,21 @@ private:
     int32 ShutdownId = 0;
     int32 CompletionId = 0;
     int32 DiagnosticsId = 0;
+    int32 SemanticTokensId = 0;
+    int32 SemanticTokensVersion = 0;
+    int32 DefinitionId = 0;
+    int32 DefinitionVersion = 0;
+    int32 DocumentLinksId = 0;
+    int32 DocumentLinksVersion = 0;
     bool bOpenClose = false;
     bool bPullDiagnostics = false;
+    bool bSupportsDefinition = false;
+    bool bSupportsDocumentLinks = false;
     bool bSendSave = false;
     bool bSendSaveText = false;
     bool bAnnounced = false;
     double Deadline = 0.0;
-    double DiagnosticsAt = 0.0;
+    double AnalyzeAt = 0.0;
 };
 
 bool FCliceClient::FImpl::Start(const FString& Executable, const FString& WorkspaceRoot)
@@ -408,10 +480,18 @@ bool FCliceClient::FImpl::Start(const FString& Executable, const FString& Worksp
     CompletionItem->SetBoolField(TEXT("snippetSupport"), false);
     const TSharedRef<FJsonObject> Completion = MakeShared<FJsonObject>();
     Completion->SetObjectField(TEXT("completionItem"), CompletionItem);
+    Completion->SetBoolField(TEXT("contextSupport"), true);
+    const TSharedRef<FJsonObject> Definition = MakeShared<FJsonObject>();
+    Definition->SetBoolField(TEXT("linkSupport"), true);
+    const TSharedRef<FJsonObject> DocumentLink = MakeShared<FJsonObject>();
+    DocumentLink->SetBoolField(TEXT("tooltipSupport"), true);
     const TSharedRef<FJsonObject> TextDocument = MakeShared<FJsonObject>();
     TextDocument->SetObjectField(TEXT("publishDiagnostics"), PublishDiagnostics);
     TextDocument->SetObjectField(TEXT("diagnostic"), Diagnostic);
     TextDocument->SetObjectField(TEXT("completion"), Completion);
+    TextDocument->SetObjectField(TEXT("definition"), Definition);
+    TextDocument->SetObjectField(TEXT("documentLink"), DocumentLink);
+    TextDocument->SetObjectField(TEXT("semanticTokens"), FCliceSemanticTokensLegend::CreateClientCapabilities());
     const TSharedRef<FJsonObject> Capabilities = MakeShared<FJsonObject>();
     Capabilities->SetObjectField(TEXT("general"), General);
     Capabilities->SetObjectField(TEXT("textDocument"), TextDocument);
@@ -450,13 +530,13 @@ void FCliceClient::FImpl::Stop()
 {
     if (State == EState::Ready)
     {
-        CancelRequest(CompletionId);
-        CancelRequest(DiagnosticsId);
+        CancelDocumentRequests();
         ShutdownId = ++RequestId;
         State = EState::ShuttingDown;
         Deadline = FPlatformTime::Seconds() + ShutdownTimeoutSeconds;
         if (Request(TEXT("shutdown"), ShutdownId))
         {
+            Owner.OnSemanticTokens.ExecuteIfBound(TArray<FCliceSemanticToken>());
             Status(TEXT("Disconnecting from clice…"));
             return;
         }
@@ -523,16 +603,10 @@ void FCliceClient::FImpl::Tick()
     {
         Fail(TEXT("clice did not respond to initialize."));
     }
-    else if (IsReady() && DiagnosticsAt > 0.0 && FPlatformTime::Seconds() >= DiagnosticsAt)
+    else if (IsReady() && AnalyzeAt > 0.0 && FPlatformTime::Seconds() >= AnalyzeAt)
     {
-        DiagnosticsAt = 0.0;
-        const TSharedRef<FJsonObject> Params = MakeShared<FJsonObject>();
-        Params->SetObjectField(TEXT("textDocument"), Document());
-        DiagnosticsId = ++RequestId;
-        if (!Request(TEXT("textDocument/diagnostic"), DiagnosticsId, Params))
-        {
-            Fail(TEXT("Could not request diagnostics from clice."));
-        }
+        AnalyzeAt = 0.0;
+        RequestAnalysis();
     }
 }
 
@@ -572,10 +646,20 @@ void FCliceClient::FImpl::ReleaseProcess(bool bTerminate)
     RequestId = 0;
     CompletionId = 0;
     DiagnosticsId = 0;
-    DiagnosticsAt = 0.0;
+    SemanticTokensId = 0;
+    SemanticTokensVersion = 0;
+    DefinitionId = 0;
+    DefinitionVersion = 0;
+    DocumentLinksId = 0;
+    DocumentLinksVersion = 0;
+    AnalyzeAt = 0.0;
+    SemanticLegend = {};
+    CompletionTriggerCharacters.Reset();
     SyncKind = 0;
     bOpenClose = false;
     bPullDiagnostics = false;
+    bSupportsDefinition = false;
+    bSupportsDocumentLinks = false;
     bSendSave = false;
     bSendSaveText = false;
 }
@@ -591,6 +675,7 @@ void FCliceClient::FImpl::ClearResults()
 {
     Owner.OnDiagnostics.ExecuteIfBound(TArray<FCliceDiagnostic>());
     Owner.OnCompletions.ExecuteIfBound(TArray<FCliceCompletion>());
+    Owner.OnSemanticTokens.ExecuteIfBound(TArray<FCliceSemanticToken>());
 }
 
 void FCliceClient::FImpl::CancelRequest(int32& Id)
@@ -604,11 +689,44 @@ void FCliceClient::FImpl::CancelRequest(int32& Id)
     Id = 0;
 }
 
-void FCliceClient::FImpl::ScheduleDiagnostics()
+void FCliceClient::FImpl::CancelDocumentRequests()
 {
-    // A pull request asks clice to analyze this version when idle rather than on every keystroke.
+    CancelRequest(CompletionId);
     CancelRequest(DiagnosticsId);
-    DiagnosticsAt = IsReady() && bAnnounced && bPullDiagnostics ? FPlatformTime::Seconds() + 0.25 : 0.0;
+    CancelRequest(SemanticTokensId);
+    CancelRequest(DefinitionId);
+    CancelRequest(DocumentLinksId);
+}
+
+void FCliceClient::FImpl::ScheduleAnalysis()
+{
+    // Request the current snapshot after a pause in document changes.
+    AnalyzeAt = IsReady() && bAnnounced && (bPullDiagnostics || SemanticLegend.IsValid())
+        ? FPlatformTime::Seconds() + 0.25 : 0.0;
+}
+
+void FCliceClient::FImpl::RequestAnalysis()
+{
+    const TSharedRef<FJsonObject> Params = MakeShared<FJsonObject>();
+    Params->SetObjectField(TEXT("textDocument"), Document());
+    if (bPullDiagnostics)
+    {
+        DiagnosticsId = ++RequestId;
+        if (!Request(TEXT("textDocument/diagnostic"), DiagnosticsId, Params))
+        {
+            Fail(TEXT("Could not request diagnostics from clice."));
+            return;
+        }
+    }
+    if (SemanticLegend.IsValid())
+    {
+        SemanticTokensVersion = DocumentVersion;
+        SemanticTokensId = ++RequestId;
+        if (!Request(TEXT("textDocument/semanticTokens/full"), SemanticTokensId, Params))
+        {
+            Fail(TEXT("Could not request semantic highlighting from clice."));
+        }
+    }
 }
 
 void FCliceClient::FImpl::OpenDocument(const FString& AbsolutePath, const FString& Text)
@@ -654,7 +772,7 @@ void FCliceClient::FImpl::AnnounceDocument()
         }
     }
     bAnnounced = true;
-    ScheduleDiagnostics();
+    ScheduleAnalysis();
 }
 
 void FCliceClient::FImpl::ChangeDocument(const FString& Text)
@@ -663,8 +781,7 @@ void FCliceClient::FImpl::ChangeDocument(const FString& Text)
     {
         return;
     }
-    CancelRequest(CompletionId);
-    CancelRequest(DiagnosticsId);
+    CancelDocumentRequests();
     ++DocumentVersion;
     TSharedPtr<FJsonObject> Params;
     if (IsReady() && bAnnounced && SyncKind != 0)
@@ -689,14 +806,13 @@ void FCliceClient::FImpl::ChangeDocument(const FString& Text)
         Fail(TEXT("Could not synchronize the document to clice."));
         return;
     }
-    ScheduleDiagnostics();
+    ScheduleAnalysis();
 }
 
 void FCliceClient::FImpl::CloseDocument()
 {
-    CancelRequest(CompletionId);
-    CancelRequest(DiagnosticsId);
-    DiagnosticsAt = 0.0;
+    CancelDocumentRequests();
+    AnalyzeAt = 0.0;
     bool bSendFailed = false;
     if (IsReady() && bAnnounced && bOpenClose)
     {
@@ -733,20 +849,76 @@ void FCliceClient::FImpl::DocumentSaved()
     }
 }
 
-bool FCliceClient::FImpl::RequestCompletion(int32 Line, int32 Character)
+bool FCliceClient::FImpl::IsCompletionTriggerCharacter(const FString& Character) const
 {
-    if (!IsReady() || !bAnnounced || Line < 0 || Character < 0)
+    return IsReady() && CompletionTriggerCharacters.ContainsByPredicate([&Character](const FString& Candidate)
+    {
+        return Candidate.Equals(Character, ESearchCase::CaseSensitive);
+    });
+}
+
+bool FCliceClient::FImpl::RequestCompletion(int32 Line, int32 Character,
+    ECliceCompletionTrigger Trigger, const FString& TriggerCharacter)
+{
+    if (!IsReady() || !bAnnounced || Line < 0 || Character < 0
+        || (Trigger == ECliceCompletionTrigger::TriggerCharacter && !IsCompletionTriggerCharacter(TriggerCharacter)))
     {
         return false;
     }
     CancelRequest(CompletionId);
+    const TSharedRef<FJsonObject> Context = MakeShared<FJsonObject>();
+    Context->SetNumberField(TEXT("triggerKind"), static_cast<uint8>(Trigger));
+    if (Trigger == ECliceCompletionTrigger::TriggerCharacter)
+    {
+        Context->SetStringField(TEXT("triggerCharacter"), TriggerCharacter);
+    }
     const TSharedRef<FJsonObject> Params = MakeShared<FJsonObject>();
     Params->SetObjectField(TEXT("textDocument"), Document());
     Params->SetObjectField(TEXT("position"), Position(Line, Character));
+    Params->SetObjectField(TEXT("context"), Context);
     CompletionId = ++RequestId;
     if (!Request(TEXT("textDocument/completion"), CompletionId, Params))
     {
         Fail(TEXT("Could not request completion from clice."));
+        return false;
+    }
+    return true;
+}
+
+bool FCliceClient::FImpl::RequestDefinition(int32 Line, int32 Character)
+{
+    if (!IsReady() || !bAnnounced || !bSupportsDefinition || Line < 0 || Character < 0)
+    {
+        return false;
+    }
+    CancelRequest(DefinitionId);
+    const TSharedRef<FJsonObject> Params = MakeShared<FJsonObject>();
+    Params->SetObjectField(TEXT("textDocument"), Document());
+    Params->SetObjectField(TEXT("position"), Position(Line, Character));
+    DefinitionVersion = DocumentVersion;
+    DefinitionId = ++RequestId;
+    if (!Request(TEXT("textDocument/definition"), DefinitionId, Params))
+    {
+        Fail(TEXT("Could not request a definition from clice."));
+        return false;
+    }
+    return true;
+}
+
+bool FCliceClient::FImpl::RequestDocumentLinks()
+{
+    if (!SupportsDocumentLinks() || !bAnnounced)
+    {
+        return false;
+    }
+    CancelRequest(DocumentLinksId);
+    const TSharedRef<FJsonObject> Params = MakeShared<FJsonObject>();
+    Params->SetObjectField(TEXT("textDocument"), Document());
+    DocumentLinksVersion = DocumentVersion;
+    DocumentLinksId = ++RequestId;
+    if (!Request(TEXT("textDocument/documentLink"), DocumentLinksId, Params))
+    {
+        Fail(TEXT("Could not request document links from clice."));
         return false;
     }
     return true;
@@ -964,6 +1136,21 @@ void FCliceClient::FImpl::Receive(const FJsonObject& Message)
             DeliverDiagnostics(*Result, TEXT("items"));
         }
     }
+    else if (State == EState::Ready && Id == SemanticTokensId)
+    {
+        SemanticTokensId = 0;
+        SemanticTokens(Message);
+    }
+    else if (State == EState::Ready && Id == DefinitionId)
+    {
+        DefinitionId = 0;
+        Definitions(Message);
+    }
+    else if (State == EState::Ready && Id == DocumentLinksId)
+    {
+        DocumentLinksId = 0;
+        DocumentLinks(Message);
+    }
 }
 
 void FCliceClient::FImpl::Initialized(const FJsonObject& Response)
@@ -1008,6 +1195,27 @@ void FCliceClient::FImpl::Initialized(const FJsonObject& Response)
         bOpenClose = SyncKind != 0;
     }
     bPullDiagnostics = ObjectField(*Capabilities, TEXT("diagnosticProvider")).IsValid();
+    bSupportsDefinition = HasProvider(*Capabilities, TEXT("definitionProvider"));
+    bSupportsDocumentLinks = HasProvider(*Capabilities, TEXT("documentLinkProvider"));
+    if (const TSharedPtr<FJsonObject> Completion = ObjectField(*Capabilities, TEXT("completionProvider")))
+    {
+        const TArray<TSharedPtr<FJsonValue>>* TriggerCharacters = nullptr;
+        if (Completion->TryGetArrayField(TEXT("triggerCharacters"), TriggerCharacters))
+        {
+            for (const TSharedPtr<FJsonValue>& Value : *TriggerCharacters)
+            {
+                FString Character;
+                if (Value && Value->Type == EJson::String && Value->TryGetString(Character) && !Character.IsEmpty())
+                {
+                    CompletionTriggerCharacters.Add(MoveTemp(Character));
+                }
+            }
+        }
+    }
+    if (const TSharedPtr<FJsonObject> Provider = ObjectField(*Capabilities, TEXT("semanticTokensProvider")))
+    {
+        SemanticLegend.ReadProvider(*Provider);
+    }
 
     if (!Notify(TEXT("initialized"), MakeShared<FJsonObject>()))
     {
@@ -1101,6 +1309,100 @@ void FCliceClient::FImpl::Completions(const FJsonObject& Response)
     Owner.OnCompletions.ExecuteIfBound(Results);
 }
 
+void FCliceClient::FImpl::Definitions(const FJsonObject& Response)
+{
+    if (!bAnnounced || DefinitionVersion != DocumentVersion)
+    {
+        return;
+    }
+
+    TArray<FCliceLocation> Locations;
+    const auto AddLocation = [&Locations](const FJsonObject& Object)
+    {
+        FCliceLocation Location;
+        if (TryReadLocation(Object, Location))
+        {
+            Locations.Add(MoveTemp(Location));
+        }
+    };
+
+    if (const TSharedPtr<FJsonObject> Result = ObjectField(Response, TEXT("result")))
+    {
+        AddLocation(*Result);
+    }
+    else
+    {
+        const TArray<TSharedPtr<FJsonValue>>* ResultArray = nullptr;
+        if (Response.TryGetArrayField(TEXT("result"), ResultArray))
+        {
+            for (const TSharedPtr<FJsonValue>& Value : *ResultArray)
+            {
+                const TSharedPtr<FJsonObject>* Location = nullptr;
+                if (Value && Value->TryGetObject(Location) && *Location)
+                {
+                    AddLocation(**Location);
+                }
+            }
+        }
+    }
+    Owner.OnDefinitions.ExecuteIfBound(Locations);
+}
+
+void FCliceClient::FImpl::DocumentLinks(const FJsonObject& Response)
+{
+    if (!bAnnounced || DocumentLinksVersion != DocumentVersion)
+    {
+        return;
+    }
+
+    TArray<FCliceDocumentLink> Links;
+    const TArray<TSharedPtr<FJsonValue>>* Result = nullptr;
+    if (Response.TryGetArrayField(TEXT("result"), Result))
+    {
+        for (const TSharedPtr<FJsonValue>& Value : *Result)
+        {
+            const TSharedPtr<FJsonObject>* Entry = nullptr;
+            FString Target;
+            if (!Value || !Value->TryGetObject(Entry) || !*Entry
+                || !(*Entry)->TryGetStringField(TEXT("target"), Target))
+            {
+                continue;
+            }
+            FCliceDocumentLink Link;
+            Link.Target.Path = FromFileUri(Target);
+            const TSharedPtr<FJsonObject> Range = ObjectField(**Entry, TEXT("range"));
+            if (!Link.Target.Path.IsEmpty() && !FPaths::IsRelative(Link.Target.Path)
+                && Range && TryReadRange(*Range, Link.Source))
+            {
+                (*Entry)->TryGetStringField(TEXT("tooltip"), Link.Tooltip);
+                Links.Add(MoveTemp(Link));
+            }
+        }
+    }
+    Owner.OnDocumentLinks.ExecuteIfBound(Links);
+}
+
+void FCliceClient::FImpl::SemanticTokens(const FJsonObject& Response)
+{
+    if (!bAnnounced || SemanticTokensVersion != DocumentVersion)
+    {
+        return;
+    }
+
+    if (const TSharedPtr<FJsonObject> Result = ObjectField(Response, TEXT("result")))
+    {
+        TArray<FCliceSemanticToken> Tokens;
+        if (SemanticLegend.Decode(*Result, DocumentText, Tokens))
+        {
+            Owner.OnSemanticTokens.ExecuteIfBound(Tokens);
+        }
+        else
+        {
+            UE_LOG(LogCppEditorClice, Verbose, TEXT("Ignored malformed semantic tokens for %s"), *DocumentPath);
+        }
+    }
+}
+
 void FCliceClient::FImpl::ReadErrorPipe()
 {
     TArray<uint8> Bytes;
@@ -1139,4 +1441,18 @@ void FCliceClient::OpenDocument(const FString& AbsolutePath, const FString& Text
 void FCliceClient::ChangeDocument(const FString& Text) { Impl->ChangeDocument(Text); }
 void FCliceClient::CloseDocument() { Impl->CloseDocument(); }
 void FCliceClient::DocumentSaved() { Impl->DocumentSaved(); }
-bool FCliceClient::RequestCompletion(int32 Line, int32 Utf16Character) { return Impl->RequestCompletion(Line, Utf16Character); }
+bool FCliceClient::IsCompletionTriggerCharacter(const FString& Character) const
+{
+    return Impl->IsCompletionTriggerCharacter(Character);
+}
+bool FCliceClient::RequestCompletion(int32 Line, int32 Utf16Character,
+    ECliceCompletionTrigger Trigger, const FString& TriggerCharacter)
+{
+    return Impl->RequestCompletion(Line, Utf16Character, Trigger, TriggerCharacter);
+}
+bool FCliceClient::RequestDefinition(int32 Line, int32 Utf16Character)
+{
+    return Impl->RequestDefinition(Line, Utf16Character);
+}
+bool FCliceClient::SupportsDocumentLinks() const { return Impl->SupportsDocumentLinks(); }
+bool FCliceClient::RequestDocumentLinks() { return Impl->RequestDocumentLinks(); }

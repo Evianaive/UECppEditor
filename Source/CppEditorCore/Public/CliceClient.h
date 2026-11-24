@@ -30,9 +30,42 @@ struct FCliceCompletion
     TOptional<FCliceRange> Replacement;
 };
 
+enum class ECliceCompletionTrigger : uint8
+{
+    Invoked = 1,
+    TriggerCharacter = 2,
+    TriggerForIncompleteCompletions = 3
+};
+
+struct FCliceLocation
+{
+    FString Path;
+    FCliceRange Range;
+};
+
+struct FCliceDocumentLink
+{
+    FCliceRange Source;
+    FCliceLocation Target;
+    FString Tooltip;
+};
+
+// Character and Length use UTF-16 code units, and tokens stay within one line.
+struct FCliceSemanticToken
+{
+    int32 Line = 0;
+    int32 Character = 0;
+    int32 Length = 0;
+    FString Type;
+    TArray<FString> Modifiers;
+};
+
 DECLARE_DELEGATE_OneParam(FCliceStatusHandler, const FString&);
 DECLARE_DELEGATE_OneParam(FCliceDiagnosticsHandler, const TArray<FCliceDiagnostic>&);
 DECLARE_DELEGATE_OneParam(FCliceCompletionsHandler, const TArray<FCliceCompletion>&);
+DECLARE_DELEGATE_OneParam(FCliceDefinitionsHandler, const TArray<FCliceLocation>&);
+DECLARE_DELEGATE_OneParam(FCliceDocumentLinksHandler, const TArray<FCliceDocumentLink>&);
+DECLARE_DELEGATE_OneParam(FCliceSemanticTokensHandler, const TArray<FCliceSemanticToken>&);
 
 // Call all methods on the same thread. Delegates are delivered on that thread.
 class CPPEDITORCORE_API FCliceClient
@@ -54,11 +87,20 @@ public:
     void ChangeDocument(const FString& Text);
     void CloseDocument();
     void DocumentSaved();
-    bool RequestCompletion(int32 Line, int32 Utf16Character);
+    bool IsCompletionTriggerCharacter(const FString& Character) const;
+    bool RequestCompletion(int32 Line, int32 Utf16Character,
+        ECliceCompletionTrigger Trigger = ECliceCompletionTrigger::Invoked, const FString& TriggerCharacter = {});
+    bool RequestDefinition(int32 Line, int32 Utf16Character);
+    bool SupportsDocumentLinks() const;
+    bool RequestDocumentLinks();
 
     FCliceStatusHandler OnStatus;
     FCliceDiagnosticsHandler OnDiagnostics;
     FCliceCompletionsHandler OnCompletions;
+    // Each delegate reports a completed request. Document changes cancel outstanding navigation requests.
+    FCliceDefinitionsHandler OnDefinitions;
+    FCliceDocumentLinksHandler OnDocumentLinks;
+    FCliceSemanticTokensHandler OnSemanticTokens;
 
 private:
     class FImpl;
