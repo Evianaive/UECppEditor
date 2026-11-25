@@ -8,6 +8,10 @@
 #include "Layout/Geometry.h"
 #include "Misc/Char.h"
 
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Misc/AutomationTest.h"
+#endif
+
 namespace CppSyntax
 {
 enum class ESyntax : uint8
@@ -318,12 +322,20 @@ class FCppLexer
 public:
     void ReadLine(FStringView Line, FTokens& Tokens);
 
+    bool HasSameState(const FCppLexer& Other) const
+    {
+        return Context == Other.Context && bContinuedDirective == Other.bContinuedDirective &&
+            (Context != EContext::QuotedLiteral || ClosingQuote == Other.ClosingQuote) &&
+            (Context != EContext::RawLiteral || RawEnd == Other.RawEnd ||
+                RawEnd->Equals(*Other.RawEnd, ESearchCase::CaseSensitive));
+    }
+
 private:
     int32 ReadCodeToken(FStringView Line, int32 Begin, bool& bCanStartDirective, bool& bDirective, FTokens& Tokens);
 
     EContext Context = EContext::Code;
     TCHAR ClosingQuote = 0;
-    FString RawEnd;
+    TSharedPtr<const FString> RawEnd;
     bool bContinuedDirective = false;
 };
 
@@ -389,7 +401,7 @@ int32 FCppLexer::ReadCodeToken(FStringView Line, int32 Begin, bool& bCanStartDir
         if (RawBody != INDEX_NONE)
         {
             Context = EContext::RawLiteral;
-            RawEnd = TEXT(")") + FString(RawBody - Quote - 1, Line.GetData() + Quote + 1) + TEXT("\"");
+            RawEnd = MakeShared<FString>(TEXT(")") + FString(RawBody - Quote - 1, Line.GetData() + Quote + 1) + TEXT("\""));
             AddToken(Tokens, Begin, RawBody + 1, ESyntax::Literal);
             return RawBody + 1;
         }
@@ -469,12 +481,13 @@ void FCppLexer::ReadLine(FStringView Line, FTokens& Tokens)
             break;
         case EContext::RawLiteral:
         {
-            const int32 Closing = Line.Find(FStringView(RawEnd), Begin);
-            End = Closing == INDEX_NONE ? Line.Len() : Closing + RawEnd.Len();
+            const int32 Closing = Line.Find(FStringView(*RawEnd), Begin);
+            End = Closing == INDEX_NONE ? Line.Len() : Closing + RawEnd->Len();
             AddToken(Tokens, Begin, End, ESyntax::Literal);
             if (Closing != INDEX_NONE)
             {
                 Context = EContext::Code;
+                RawEnd.Reset();
             }
             break;
         }
@@ -488,6 +501,99 @@ void FCppLexer::ReadLine(FStringView Line, FTokens& Tokens)
         Context = EContext::Code;
     }
     bContinuedDirective = bDirective && bSpliced;
+}
+
+class FCppLexicalCache
+{
+public:
+    int32 Update(const FString& Source, const TArray<FTextRange>& Ranges);
+    const TArray<FToken>& GetTokens(int32 LineIndex) const { return Lines[LineIndex].Tokens; }
+
+private:
+    struct FLexicalLine
+    {
+        TArray<FToken> Tokens;
+        FCppLexer OutgoingState;
+    };
+
+    FString PreviousSource;
+    TArray<FTextRange> PreviousRanges;
+    TArray<FLexicalLine> Lines;
+};
+
+int32 FCppLexicalCache::Update(const FString& Source, const TArray<FTextRange>& Ranges)
+{
+    const int32 OldCount = Lines.Num();
+    const int32 NewCount = Ranges.Num();
+    if (OldCount == NewCount && PreviousSource.Equals(Source, ESearchCase::CaseSensitive))
+    {
+        return 0;
+    }
+
+    const FStringView OldText(PreviousSource);
+    const FStringView NewText(Source);
+    const auto LineMatches = [&](int32 OldIndex, int32 NewIndex)
+    {
+        const FTextRange& Old = PreviousRanges[OldIndex];
+        const FTextRange& New = Ranges[NewIndex];
+        return OldText.Mid(Old.BeginIndex, Old.Len()).Equals(NewText.Mid(New.BeginIndex, New.Len()),
+            ESearchCase::CaseSensitive);
+    };
+
+    const int32 SharedCount = FMath::Min(OldCount, NewCount);
+    int32 Prefix = 0;
+    while (Prefix < SharedCount && LineMatches(Prefix, Prefix))
+    {
+        ++Prefix;
+    }
+    int32 Suffix = 0;
+    while (Suffix < SharedCount - Prefix && LineMatches(OldCount - 1 - Suffix, NewCount - 1 - Suffix))
+    {
+        ++Suffix;
+    }
+
+    const int32 OldSuffixBegin = OldCount - Suffix;
+    const int32 NewSuffixBegin = NewCount - Suffix;
+    FCppLexer Incoming = Prefix > 0 ? Lines[Prefix - 1].OutgoingState : FCppLexer();
+    FCppLexer OldSuffixIncoming = OldSuffixBegin > 0 ? Lines[OldSuffixBegin - 1].OutgoingState : FCppLexer();
+    // Preserve the matching suffix and move it only when lines were added or removed.
+    if (NewCount < OldCount)
+    {
+        Lines.RemoveAt(NewSuffixBegin, OldCount - NewCount, EAllowShrinking::No);
+    }
+    else if (NewCount > OldCount)
+    {
+        Lines.InsertDefaulted(OldSuffixBegin, NewCount - OldCount);
+    }
+
+    int32 Relexed = 0;
+    FTokens Scratch;
+    const auto RelexLine = [&](int32 Index)
+    {
+        const FTextRange& Range = Ranges[Index];
+        Scratch.Reset();
+        Incoming.ReadLine(NewText.Mid(Range.BeginIndex, Range.Len()), Scratch);
+        FLexicalLine& Line = Lines[Index];
+        Line.Tokens.Reset(Scratch.Num());
+        Line.Tokens.Append(Scratch);
+        Line.OutgoingState = Incoming;
+        ++Relexed;
+    };
+    for (int32 Index = Prefix; Index < NewSuffixBegin; ++Index)
+    {
+        RelexLine(Index);
+    }
+
+    // Once the incoming state matches, the remaining equal line text necessarily produces
+    // the cached tokens and states. This also handles edits to CRLF without re-lexing.
+    for (int32 Index = NewSuffixBegin; Index < NewCount && !Incoming.HasSameState(OldSuffixIncoming); ++Index)
+    {
+        OldSuffixIncoming = Lines[Index].OutgoingState;
+        RelexLine(Index);
+    }
+    PreviousSource = Source;
+    PreviousRanges = Ranges;
+    return Relexed;
 }
 
 void ApplyOverlay(FTokens& Tokens, const FTokens& Overlay)
@@ -673,6 +779,13 @@ bool JoinsIdentifier(FStringView Line, int32 Begin, int32 End)
 }
 }
 
+FCppSyntaxMarshaller::FCppSyntaxMarshaller()
+    : LexicalCache(MakeUnique<CppSyntax::FCppLexicalCache>())
+{
+}
+
+FCppSyntaxMarshaller::~FCppSyntaxMarshaller() = default;
+
 bool FCppSyntaxMarshaller::SetSemanticTokens(const TArray<FCliceSemanticToken>& Tokens, const FString& Source)
 {
     TArray<FStyledSemanticToken> Incoming;
@@ -805,11 +918,11 @@ void FCppSyntaxMarshaller::SetText(const FString& SourceString, FTextLayout& Tar
 
     TArray<FTextRange> LineRanges;
     FTextRange::CalculateLineRangesFromString(SourceString, LineRanges);
+    LexicalCache->Update(SourceString, LineRanges);
     TArray<FTextRange> ReflectionRanges;
     TArray<FCppReflectionInvocation> Invocations;
     FindReflectionSyntaxRanges(SourceString, ReflectionRanges, Invocations);
 
-    FCppLexer Lexer;
     FTokens Tokens;
     FTokens Overlay;
     FTokens Macros;
@@ -825,7 +938,7 @@ void FCppSyntaxMarshaller::SetText(const FString& SourceString, FTextLayout& Tar
     {
         const FTextRange& LineRange = LineRanges[LineIndex];
         TSharedRef<FString> Line = MakeShared<FString>(SourceString.Mid(LineRange.BeginIndex, LineRange.Len()));
-        Lexer.ReadLine(FStringView(*Line), Tokens);
+        Tokens.Append(LexicalCache->GetTokens(LineIndex));
 
         Overlay.Reset();
         Inactive.Reset();
@@ -920,3 +1033,84 @@ void FCppSyntaxMarshaller::SetText(const FString& SourceString, FTextLayout& Tar
     }
     TargetTextLayout.AddLines(Lines);
 }
+
+#if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCppIncrementalLexingTest, "UECppEditor.Slate.IncrementalLexing",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FCppIncrementalLexingTest::RunTest(const FString& Parameters)
+{
+    using namespace CppSyntax;
+
+    const auto Check = [this](FCppLexicalCache& Cache, const TCHAR* Scenario, const FString& Source, int32 ExpectedRelex)
+    {
+        TArray<FTextRange> Ranges;
+        FTextRange::CalculateLineRangesFromString(Source, Ranges);
+        const int32 Relexed = Cache.Update(Source, Ranges);
+        AddInfo(FString::Printf(TEXT("%s: re-lexed %d/%d lines"), Scenario, Relexed, Ranges.Num()));
+        TestEqual(FString::Printf(TEXT("%s re-lex count"), Scenario), Relexed, ExpectedRelex);
+
+        FCppLexer ColdLexer;
+        FTokens Scratch;
+        const FStringView Text(Source);
+        for (int32 Index = 0; Index < Ranges.Num(); ++Index)
+        {
+            const FTextRange& Range = Ranges[Index];
+            Scratch.Reset();
+            ColdLexer.ReadLine(Text.Mid(Range.BeginIndex, Range.Len()), Scratch);
+            const TArray<FToken>& Cached = Cache.GetTokens(Index);
+            bool bEqual = Cached.Num() == Scratch.Num();
+            for (int32 TokenIndex = 0; bEqual && TokenIndex < Cached.Num(); ++TokenIndex)
+            {
+                const FToken& Left = Cached[TokenIndex];
+                const FToken& Right = Scratch[TokenIndex];
+                bEqual = Left.Begin == Right.Begin && Left.End == Right.End && Left.Syntax == Right.Syntax;
+            }
+            if (!bEqual)
+            {
+                AddError(FString::Printf(TEXT("%s differs from cold lexing at line %d"), Scenario, Index + 1));
+                break;
+            }
+        }
+    };
+
+    FCppLexicalCache LargeCache;
+    FString Large;
+    for (int32 Line = 0; Line < 1024; ++Line)
+    {
+        if (Line > 0)
+        {
+            Large.AppendChar(TEXT('\n'));
+        }
+        Large += FString::Printf(TEXT("int Value%d = %d;"), Line, Line);
+    }
+    Check(LargeCache, TEXT("1024-line initial load"), Large, 1024);
+    const FString CaseEdit = Large.Replace(TEXT("int Value512"), TEXT("Int Value512"), ESearchCase::CaseSensitive);
+    Check(LargeCache, TEXT("Case-sensitive one-line edit"), CaseEdit, 1);
+    Check(LargeCache, TEXT("Same-source semantic refresh"), CaseEdit, 0);
+    const FString CrLf = CaseEdit.Replace(TEXT("\n"), TEXT("\r\n"), ESearchCase::CaseSensitive);
+    Check(LargeCache, TEXT("CRLF-only edit"), CrLf, 0);
+    const FString Inserted = CrLf.Replace(TEXT("int Value20 ="), TEXT("int Added;\r\nint Value20 ="), ESearchCase::CaseSensitive);
+    Check(LargeCache, TEXT("Insert one line"), Inserted, 1);
+    Check(LargeCache, TEXT("Delete one line"), CrLf, 0);
+
+    FCppLexicalCache BlockCache;
+    const FString Block = TEXT("int before;\n/* opener\nint middle;\n*/\nint after;\nint tail;");
+    Check(BlockCache, TEXT("Block comment initial load"), Block, 6);
+    Check(BlockCache, TEXT("Block comment convergence"),
+        Block.Replace(TEXT("/* opener"), TEXT("// opener"), ESearchCase::CaseSensitive), 3);
+
+    FCppLexicalCache RawCache;
+    const FString Raw = TEXT("int before;\nconst char* Raw = R\"Tag(\nraw\n)Tag\";\nint middle;\n)tag\";\nint after;");
+    Check(RawCache, TEXT("Raw string initial load"), Raw, 7);
+    Check(RawCache, TEXT("Case-sensitive raw delimiter convergence"),
+        Raw.Replace(TEXT("R\"Tag("), TEXT("R\"tag("), ESearchCase::CaseSensitive), 5);
+
+    FCppLexicalCache DirectiveCache;
+    const FString Directive = TEXT("#define MACRO \\\n#include <source>\nint after;");
+    Check(DirectiveCache, TEXT("Preprocessor continuation initial load"), Directive, 3);
+    Check(DirectiveCache, TEXT("Preprocessor continuation convergence"),
+        Directive.Replace(TEXT(" \\"), TEXT(""), ESearchCase::CaseSensitive), 2);
+    return true;
+}
+#endif

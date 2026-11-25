@@ -3,9 +3,17 @@
 #include "CliceClient.h"
 #include "Framework/Text/PlainTextLayoutMarshaller.h"
 
+namespace CppSyntax
+{
+class FCppLexicalCache;
+}
+
 class FCppSyntaxMarshaller final : public FPlainTextLayoutMarshaller
 {
 public:
+    FCppSyntaxMarshaller();
+    ~FCppSyntaxMarshaller() override;
+
     bool RequiresLiveUpdate() const override { return true; }
     void SetText(const FString& SourceString, FTextLayout& TargetTextLayout) override;
     bool SetSemanticTokens(const TArray<FCliceSemanticToken>& Tokens, const FString& Source);
@@ -23,6 +31,7 @@ private:
 
     void RemapSemanticTokens(const FString& SourceString);
 
+    TUniquePtr<CppSyntax::FCppLexicalCache> LexicalCache;
     TArray<FStyledSemanticToken> SemanticTokens;
     FString SemanticSource;
     bool bRemappedSemanticTokens = false;

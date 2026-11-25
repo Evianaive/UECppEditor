@@ -57,6 +57,8 @@ if ($LASTEXITCODE -eq 0) {
 
 打开文件就会着色关键字、注释、字面量和预处理指令。clice 返回语义信息后，可区分全局变量、局部变量和参数，区分普通成员、静态成员和函数，以及类型别名、枚举项、模板参数、宏参数、重载运算符等类别。`UCLASS`、`UFUNCTION`、`UPROPERTY` 等反射宏中的说明符有独立颜色。clice 分析尚未完成时，编辑区继续显示本地语法高亮。 [clice 的 C++ token 分类](https://docs.clice.io/clice/features/semantic-tokens)
 
+编辑时会复用未改动行的词法结果。跨行注释、原始字符串或预处理续行改变上下文时，会继续扫描受影响的行，直到词法状态恢复一致。未受影响的语义颜色会在后台分析期间保留。
+
 ## Windows 编译数据库
 
 `compile_commands.json` 是跨平台的 JSON 格式，Windows 可以用 MSVC 的 `cl.exe` 和 `@file.rsp`。UE 5.9 的 UBT 有 `GenerateClangDatabase` 模式。可按每个工程、Editor target 和配置独立导出。该模式关闭目标 C++ 的 Unity/PCH，保留项目定义、包含目录和 UHT 生成头路径。实现位于引擎的 `Engine/Source/Programs/UnrealBuildTool/Modes/GenerateClangDatabase.cs`。 [Clang JSON 格式](https://clang.llvm.org/docs/JSONCompilationDatabase.html)
