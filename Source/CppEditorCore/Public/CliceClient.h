@@ -22,12 +22,18 @@ struct FCliceDiagnostic : FCliceRange
     FString Message;
 };
 
+struct FCliceTextEdit : FCliceRange
+{
+    FString Text;
+};
+
 struct FCliceCompletion
 {
     FString Label;
     FString InsertText;
     FString Detail;
     TOptional<FCliceRange> Replacement;
+    TArray<FCliceTextEdit> AdditionalEdits;
 };
 
 enum class ECliceCompletionTrigger : uint8

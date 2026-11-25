@@ -223,7 +223,10 @@ FCliceCompletion ReadCompletion(const FJsonObject& Item, const TSharedPtr<FJsonO
     TSharedPtr<FJsonObject> Replacement;
     if (TextEdit)
     {
-        TextEdit->TryGetStringField(TEXT("newText"), Completion.InsertText);
+        if (!TextEdit->TryGetStringField(TEXT("newText"), Completion.InsertText))
+        {
+            return {};
+        }
         Replacement = ObjectField(*TextEdit, TEXT("range"));
         if (!Replacement)
         {
@@ -248,9 +251,41 @@ FCliceCompletion ReadCompletion(const FJsonObject& Item, const TSharedPtr<FJsonO
         }
     }
     FCliceRange Range;
-    if (Replacement && TryReadRange(*Replacement, Range))
+    if (Replacement)
     {
+        if (!TryReadRange(*Replacement, Range))
+        {
+            return {};
+        }
         Completion.Replacement = Range;
+    }
+    const TArray<TSharedPtr<FJsonValue>>* AdditionalEdits = nullptr;
+    if (Item.TryGetArrayField(TEXT("additionalTextEdits"), AdditionalEdits))
+    {
+        for (const TSharedPtr<FJsonValue>& Value : *AdditionalEdits)
+        {
+            const TSharedPtr<FJsonObject>* Edit = nullptr;
+            if (!Value || !Value->TryGetObject(Edit) || !*Edit)
+            {
+                return {};
+            }
+            FCliceTextEdit Parsed;
+            const TSharedPtr<FJsonObject> EditRange = ObjectField(**Edit, TEXT("range"));
+            if (!EditRange || !TryReadRange(*EditRange, Parsed) || !(*Edit)->TryGetStringField(TEXT("newText"), Parsed.Text))
+            {
+                return {};
+            }
+            const FString Preview = Parsed.Text.TrimStartAndEnd();
+            if (Preview.StartsWith(TEXT("#include ")) && !Preview.Contains(TEXT("\n")))
+            {
+                if (!Completion.Detail.IsEmpty())
+                {
+                    Completion.Detail += TEXT("  ");
+                }
+                Completion.Detail += Preview;
+            }
+            Completion.AdditionalEdits.Add(MoveTemp(Parsed));
+        }
     }
     return Completion;
 }

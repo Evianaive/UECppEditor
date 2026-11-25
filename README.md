@@ -38,6 +38,8 @@ if ($LASTEXITCODE -eq 0) {
 | 跳转定义或头文件 | 光标放在符号或 `#include` 路径上按 `F12`，也可按住 `Ctrl` 单击。 |
 | 导航历史 | `Alt+左方向键` 返回，`Alt+右方向键` 前进。 |
 | 代码补全 | 输入标识符或 `.`、`->`、`::` 等触发字符时，候选出现在光标附近。`Ctrl+Space` 可主动唤起。方向键选择，`Enter` 或 `Tab` 接受，`Esc` 关闭。 |
+| 头文件补全 | 键入 `#incl` 补全指令名。键入 `#include "` 或 `#include <` 后继续输入路径。clice 按当前编译命令的搜索路径列出目录和头文件。 |
+| 缩进 | 没有可见候选时，`Tab` 插入到下一个四列缩进位置。可以选中多行统一缩进。`Shift+Tab` 减少一级缩进。 |
 | 查看诊断 | 悬停在波浪线或行号旁的标记上查看消息。底部 **Problems** 展开诊断列表，点击一项可以跳到对应位置。 |
 | 保存 | `Ctrl+S` 保存当前文件。关闭编辑器时可一次保存所有修改。 |
 
@@ -46,6 +48,8 @@ if ($LASTEXITCODE -eq 0) {
 1. 解压完整的 [clice Win64 发布包](https://github.com/clice-io/clice/releases/tag/v1.0.0)，保留可执行文件旁的 Clang 资源目录。
 2. 按下节为当前 Editor target 导出 `compile_commands.json`。在标签页把 **Workspace directory** 设为编译数据库所在的工程目录，把 **clice executable path** 设为解压出的 `bin\clice.exe`，点击 **Connect**。
 3. 打开编译数据库中的一个 `.cpp`，或者打开由该翻译单元包含的头文件。编辑时 clice 分析内存中尚未保存的内容。
+
+项目索引有时会提供来自当前文件尚未包含的头文件的符号。如果候选附带 `#include`，选择它会把引用和头文件一起写进当前缓冲区，一次撤销可恢复两处改动。UE 反射头的 `.generated.h` 仍保留在 include 列表末尾。模块依赖继续以 `.Build.cs` 和 UBT 的编译命令为准。
 
 两个宿主都接受 `-Workspace="..."`、`-Clice="..."` 和 `-File="..."`。传入 clice 路径会在控件打开时连接服务器。普通文件打开和保存可以独立使用。
 

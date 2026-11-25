@@ -42,6 +42,7 @@ constexpr int32 NavigationLimit = 128;
 constexpr float CompletionRowHeight = 25.f;
 constexpr float CompletionMaxHeight = 200.f;
 constexpr float CompletionMaxWidth = 480.f;
+constexpr int32 IndentWidth = 4;
 
 DECLARE_DELEGATE_OneParam(FOnCodeTyped, TCHAR);
 DECLARE_DELEGATE_RetVal_TwoParams(FReply, FOnCodeControlClick, const FGeometry&, const FPointerEvent&);
@@ -54,8 +55,13 @@ public:
 
     FReply OnKeyChar(const FGeometry& Geometry, const FCharacterEvent& Event) override
     {
-        const FReply Reply = SMultiLineEditableText::OnKeyChar(Geometry, Event);
         const TCHAR Character = Event.GetCharacter();
+        if (Character == TEXT('\t') && !Event.IsControlDown() && !Event.IsAltDown())
+        {
+            // The key-down handler has already processed the editor's Tab command.
+            return FReply::Handled();
+        }
+        const FReply Reply = SMultiLineEditableText::OnKeyChar(Geometry, Event);
         if (Reply.IsEventHandled() && !Event.IsControlDown() && !Event.IsAltDown()
             && (Character >= TEXT(' ') || Character == TEXT('\b')))
         {
@@ -116,7 +122,7 @@ FString DocumentKey(const FString& Path)
 #endif
 }
 
-bool FindLine(const FString& Text, int32 Line, FStringView& Result)
+bool FindLine(const FString& Text, int32 Line, FStringView& Result, int32* LineStart = nullptr)
 {
     int32 CurrentLine = 0;
     int32 Start = 0;
@@ -139,13 +145,131 @@ bool FindLine(const FString& Text, int32 Line, FStringView& Result)
         ++End;
     }
     Result = FStringView(Text).Mid(Start, End - Start);
+    if (LineStart)
+    {
+        *LineStart = Start;
+    }
     return true;
 }
 
-bool IsValidPosition(const FString& Text, int32 Line, int32 Column)
+int32 SpacesToNextIndentStop(int32 Column)
+{
+    return IndentWidth - Column % IndentWidth;
+}
+
+struct FIndentationEdit
+{
+    int32 Offset = 0;
+    int32 Delta = IndentWidth;
+};
+
+FIndentationEdit GetOutdentEdit(FStringView Line)
+{
+    int32 Column = 0;
+    int32 Offset = 0;
+    int32 PreviousStop = 0;
+    while (Offset < Line.Len() && (Line[Offset] == TEXT(' ') || Line[Offset] == TEXT('\t')))
+    {
+        if (Column % IndentWidth == 0)
+        {
+            PreviousStop = Offset;
+        }
+        Column += Line[Offset] == TEXT('\t') ? SpacesToNextIndentStop(Column) : 1;
+        ++Offset;
+    }
+    return { PreviousStop, PreviousStop - Offset };
+}
+
+void ChangeIndentation(const TSharedPtr<SMultiLineEditableText>& TextWidget, FSlateTextLayout& Layout, bool bOutdent)
+{
+    const FTextLocation Cursor = TextWidget->GetCursorLocation();
+    const bool bHasSelection = TextWidget->AnyTextSelected();
+    const FTextSelection Selection = bHasSelection ? TextWidget->GetSelection() : FTextSelection(Cursor, Cursor);
+    const FTextLocation& Begin = Selection.GetBeginning();
+    const FTextLocation& End = Selection.GetEnd();
+    const int32 FirstLine = Begin.GetLineIndex();
+    // An end point at column zero does not touch that line.
+    const int32 LastLine = End.GetLineIndex() - (End.GetLineIndex() > FirstLine && End.GetOffset() == 0 ? 1 : 0);
+    const TArray<FTextLayout::FLineModel>& Lines = Layout.GetLineModels();
+    if (!Lines.IsValidIndex(FirstLine) || !Lines.IsValidIndex(LastLine))
+    {
+        return;
+    }
+
+    if (!bHasSelection && !bOutdent)
+    {
+        const FStringView Line(*Lines[FirstLine].Text);
+        int32 Column = 0;
+        for (TCHAR Character : Line.Left(FMath::Min(Cursor.GetOffset(), Line.Len())))
+        {
+            Column += Character == TEXT('\t') ? SpacesToNextIndentStop(Column) : 1;
+        }
+        TextWidget->InsertTextAtCursor(FString::ChrN(SpacesToNextIndentStop(Column), TEXT(' ')));
+        return;
+    }
+
+    TArray<FIndentationEdit, TInlineAllocator<16>> Edits;
+    bool bChangeMade = false;
+    for (int32 LineIndex = FirstLine; LineIndex <= LastLine; ++LineIndex)
+    {
+        const FIndentationEdit Edit = bOutdent ? GetOutdentEdit(FStringView(*Lines[LineIndex].Text)) : FIndentationEdit{};
+        Edits.Add(Edit);
+        bChangeMade |= Edit.Delta != 0;
+    }
+    if (!bChangeMade)
+    {
+        return;
+    }
+
+    const auto AdjustLocation = [FirstLine, &Edits](const FTextLocation& Original)
+    {
+        const int32 Index = Original.GetLineIndex() - FirstLine;
+        if (!Edits.IsValidIndex(Index) || Original.GetOffset() <= Edits[Index].Offset)
+        {
+            return Original;
+        }
+        const FIndentationEdit& Edit = Edits[Index];
+        return FTextLocation(Original.GetLineIndex(), FMath::Max(Edit.Offset, Original.GetOffset() + Edit.Delta));
+    };
+
+    // Edit only indentation, in one transaction that also records the original selection.
+    const SMultiLineEditableText::FScopedEditableTextTransaction Transaction(TextWidget);
+    const FString Indent = FString::ChrN(IndentWidth, TEXT(' '));
+    for (int32 Index = 0; Index < Edits.Num(); ++Index)
+    {
+        const FIndentationEdit& Edit = Edits[Index];
+        const FTextLocation Location(FirstLine + Index, Edit.Offset);
+        if (Edit.Delta > 0)
+        {
+            Layout.InsertAt(Location, Indent);
+        }
+        else if (Edit.Delta < 0)
+        {
+            Layout.RemoveAt(Location, -Edit.Delta);
+        }
+    }
+    Layout.UpdateIfNeeded();
+    if (bHasSelection && !Layout.IsEmpty())
+    {
+        TextWidget->SelectText(AdjustLocation(Selection.LocationA), AdjustLocation(Selection.LocationB));
+    }
+    else
+    {
+        TextWidget->GoTo(AdjustLocation(Cursor));
+    }
+}
+
+bool TryTextOffset(const FString& Text, const FTextLocation& Location, int32& Offset)
 {
     FStringView LineText;
-    return Column >= 0 && FindLine(Text, Line, LineText) && Column <= LineText.Len();
+    int32 LineStart = 0;
+    const int32 Column = Location.GetOffset();
+    if (!FindLine(Text, Location.GetLineIndex(), LineText, &LineStart) || Column < 0 || Column > LineText.Len())
+    {
+        return false;
+    }
+    Offset = LineStart + Column;
+    return true;
 }
 
 bool IsInRange(const FTextLocation& Location, const FCliceRange& Range)
@@ -170,6 +294,82 @@ bool IsIncludeLine(const FString& Text, int32 Line)
     }
     const FStringView Directive = LineText.Mid(1).TrimStart();
     return Directive.StartsWith(TEXT("include")) || Directive.StartsWith(TEXT("import"));
+}
+
+int32 FindGeneratedIncludeLine(const FString& Text, const FString& Path)
+{
+    const FString GeneratedName = FPaths::GetBaseFilename(Path) + TEXT(".generated.h");
+    TArray<FTextRange> Lines;
+    FTextRange::CalculateLineRangesFromString(Text, Lines);
+    bool bInBlockComment = false;
+    for (int32 Index = 0; Index < Lines.Num(); ++Index)
+    {
+        const FTextRange& Range = Lines[Index];
+        FStringView Line = FStringView(Text).Mid(Range.BeginIndex, Range.Len()).TrimStart();
+        while (bInBlockComment || Line.StartsWith(TEXT("/*")))
+        {
+            const int32 End = Line.Find(TEXT("*/"), bInBlockComment ? 0 : 2);
+            bInBlockComment = End == INDEX_NONE;
+            if (bInBlockComment)
+            {
+                break;
+            }
+            Line = Line.Mid(End + 2).TrimStart();
+        }
+        if (bInBlockComment || Line.IsEmpty() || Line.StartsWith(TEXT("//")))
+        {
+            continue;
+        }
+        if (!Line.StartsWith(TEXT("#")))
+        {
+            break;
+        }
+        const FStringView Directive = Line.Mid(1).TrimStart();
+        if (Directive.StartsWith(TEXT("include")))
+        {
+            const FStringView Argument = Directive.Mid(7).TrimStart();
+            int32 End = 0;
+            if (Argument.Len() > 1 && (Argument[0] == TEXT('"') || Argument[0] == TEXT('<'))
+                && Argument.Mid(1).FindChar(Argument[0] == TEXT('"') ? TEXT('"') : TEXT('>'), End)
+                && FPaths::GetCleanFilename(FString(Argument.Mid(1, End))).Equals(GeneratedName, ESearchCase::IgnoreCase))
+            {
+                return Index;
+            }
+        }
+    }
+    return INDEX_NONE;
+}
+
+struct FCompletionEdit
+{
+    FTextLocation Start;
+    FTextLocation End;
+    FString Text;
+    int32 BeginOffset = 0;
+    int32 EndOffset = 0;
+};
+
+bool SetEditOffsets(const FString& Source, FCompletionEdit& Edit)
+{
+    Edit.Text.ReplaceInline(TEXT("\r\n"), TEXT("\n"));
+    Edit.Text.ReplaceInline(TEXT("\r"), TEXT("\n"));
+    return TryTextOffset(Source, Edit.Start, Edit.BeginOffset)
+        && TryTextOffset(Source, Edit.End, Edit.EndOffset) && Edit.BeginOffset <= Edit.EndOffset;
+}
+
+FTextLocation LocationFromOffset(const FString& Text, int32 Offset)
+{
+    int32 Line = 0;
+    int32 Start = 0;
+    for (int32 Index = 0; Index < Offset; ++Index)
+    {
+        if (Text[Index] == TEXT('\n'))
+        {
+            ++Line;
+            Start = Index + 1;
+        }
+    }
+    return FTextLocation(Line, Offset - Start);
 }
 
 void PushNavigationPoint(TArray<FNavigationPoint>& History, FNavigationPoint Point)
@@ -221,6 +421,7 @@ struct SCppEditor::FState
     TArray<FNavigationPoint> BackHistory;
     TArray<FNavigationPoint> ForwardHistory;
     TOptional<double> PendingChangeTime;
+    bool bSendingDocumentChange = false;
     TSharedPtr<FActiveTimerHandle> ServerTimer;
     FText DocumentMessage;
     FText ServerMessage = LOCTEXT("ServerDisconnected", "clice disconnected");
@@ -472,7 +673,7 @@ TSharedRef<SWidget> SCppEditor::BuildCompletions()
 FMargin SCppEditor::GetCompletionPlacement() const
 {
     const TSharedPtr<FSlateTextLayout> Layout = State->ViewLayout->Get();
-    if (!Layout || !State->CompletionLocation.IsSet() || !CodeOverlay)
+    if (!Layout || !State->CompletionLocation.IsSet() || !CodeOverlay || !CodeText)
     {
         return FMargin();
     }
@@ -487,23 +688,32 @@ FMargin SCppEditor::GetCompletionPlacement() const
     const FGeometry& OverlayGeometry = CodeOverlay->GetCachedGeometry();
     const FVector2D Bounds = OverlayGeometry.GetLocalSize();
     const float Scale = Layout->GetScale();
-    const FVector2D Caret = Location.GetOffset() > 0
-        ? FVector2D(Layout->GetLocationAt(Location, true)) / Scale
-        : FVector2D(Layout->GetMargin().Left - Layout->GetScaledScrollOffset().X / Scale,
-            (Line.OffsetY + Layout->GetVerticalDisplayOffset()) / Scale);
-    const FVector2D Anchor = OverlayGeometry.AbsoluteToLocal(CodeText->GetCachedGeometry().LocalToAbsolute(Caret));
-    const float LineHeight = Line.Size.Y / Scale;
-    if (Anchor.Y + LineHeight < 0 || Anchor.Y > Bounds.Y)
+    if (Scale <= 0.f || Bounds.X <= 0.0 || Bounds.Y <= 0.0)
     {
         return FMargin();
     }
+
+    const double LineTop = (Line.OffsetY + Layout->GetVerticalDisplayOffset()) / Scale;
+    const double LineBottom = LineTop + Line.Size.Y / Scale;
+    const double ColumnX = Location.GetOffset() > 0
+        ? FVector2D(Layout->GetLocationAt(Location, true)).X / Scale
+        : Layout->GetMargin().Left - Layout->GetScaledScrollOffset().X / Scale;
+    const FGeometry& CodeGeometry = CodeText->GetCachedGeometry();
+    const FVector2D CodeBounds = CodeGeometry.GetLocalSize();
+    if (ColumnX < 0.0 || ColumnX >= CodeBounds.X || LineBottom <= 0.0 || LineTop >= CodeBounds.Y)
+    {
+        return FMargin();
+    }
+
+    // A shaped run can sit below its line's top. Use the line edges for vertical placement.
+    const FVector2D Top = OverlayGeometry.AbsoluteToLocal(CodeGeometry.LocalToAbsolute(FVector2D(ColumnX, LineTop)));
+    const FVector2D Bottom = OverlayGeometry.AbsoluteToLocal(CodeGeometry.LocalToAbsolute(FVector2D(ColumnX, LineBottom)));
     const float Width = FMath::Min(CompletionMaxWidth, static_cast<float>(Bounds.X));
     const float Height = FMath::Min3(CompletionMaxHeight, static_cast<float>(Bounds.Y),
         CompletionRowHeight * State->Completions.Num() + 4.f);
-    const float Below = Anchor.Y + LineHeight;
-    return FMargin(FMath::Clamp<float>(Anchor.X, 0.f, Bounds.X - Width),
-        FMath::Clamp(Below + Height <= Bounds.Y ? Below : static_cast<float>(Anchor.Y) - Height,
-            0.f, static_cast<float>(Bounds.Y) - Height), Width, Height);
+    const double TopOffset = Bottom.Y + Height <= Bounds.Y ? Bottom.Y : Top.Y - Height;
+    return FMargin(FMath::Clamp<float>(Top.X, 0.f, Bounds.X - Width),
+        FMath::Clamp<float>(TopOffset, 0.f, Bounds.Y - Height), Width, Height);
 }
 
 bool SCppEditor::OpenFile(const FString& Path)
@@ -712,7 +922,6 @@ void SCppEditor::OnCodeChanged(const FText& Text)
     ClearCompletions();
     ClearDiagnostics();
     State->PendingChangeTime = FPlatformTime::Seconds() + ChangeDelaySeconds;
-    OnSemanticTokens({});
 }
 
 void SCppEditor::OnCursorMoved(const FTextLocation& Location)
@@ -732,6 +941,9 @@ void SCppEditor::FlushChanges()
     if (State->PendingChangeTime.IsSet())
     {
         State->PendingChangeTime.Reset();
+        // ChangeDocument invalidates its old response synchronously. The editor remaps its
+        // rendered spans locally until an authoritative result arrives for the new version.
+        TGuardValue<bool> Guard(State->bSendingDocumentChange, true);
         State->Client.ChangeDocument(State->Document.GetText());
     }
 }
@@ -880,7 +1092,7 @@ FReply SCppEditor::OnCodeKeyDown(const FGeometry&, const FKeyEvent& Event)
         ClearCompletions();
         return FReply::Handled();
     }
-    if (!State->Completions.IsEmpty())
+    if (GetCompletionVisibility() == EVisibility::Visible)
     {
         if (Key == EKeys::Up || Key == EKeys::Down)
         {
@@ -891,10 +1103,19 @@ FReply SCppEditor::OnCodeKeyDown(const FGeometry&, const FKeyEvent& Event)
             CompletionList->RequestScrollIntoView(Item);
             return FReply::Handled();
         }
-        if ((Key == EKeys::Enter || Key == EKeys::Tab) && !Event.IsShiftDown() && !Event.IsControlDown())
+        if ((Key == EKeys::Enter || Key == EKeys::Tab) && !Event.IsShiftDown() && !Event.IsControlDown() && !Event.IsAltDown())
         {
             return ApplyCompletion(State->Completions[State->SelectedCompletion]);
         }
+    }
+    if (Key == EKeys::Tab && !Event.IsControlDown() && !Event.IsAltDown() && HasDocument())
+    {
+        ClearCompletions();
+        if (const TSharedPtr<FSlateTextLayout> Layout = State->ViewLayout->Get())
+        {
+            ChangeIndentation(CodeText, *Layout, Event.IsShiftDown());
+        }
+        return FReply::Handled();
     }
     return FReply::Unhandled();
 }
@@ -1026,7 +1247,8 @@ void SCppEditor::ClearDiagnostics()
 
 void SCppEditor::OnSemanticTokens(const TArray<FCliceSemanticToken>& Tokens)
 {
-    if ((!Tokens.IsEmpty() && State->PendingChangeTime.IsSet()) || !State->SyntaxMarshaller)
+    if (State->bSendingDocumentChange ||
+        (State->PendingChangeTime.IsSet() && State->Client.IsRunning()) || !State->SyntaxMarshaller)
     {
         return;
     }
@@ -1144,45 +1366,115 @@ FReply SCppEditor::ApplyCompletion(TSharedPtr<FCliceCompletion> Completion)
         return FReply::Handled();
     }
 
-    FTextLocation Start = State->CompletionLocation.GetValue();
-    FTextLocation End = Start;
+    const FString& Source = State->Document.GetText();
+    const auto Reject = [this]
+    {
+        ClearCompletions();
+        State->DocumentMessage = LOCTEXT("InvalidCompletion", "The completion edits do not match the current text.");
+        return FReply::Handled();
+    };
+    const FTextLocation Cursor = State->CompletionLocation.GetValue();
+    FCompletionEdit Primary{ Cursor, Cursor, Completion->InsertText };
     if (Completion->Replacement.IsSet())
     {
         const FCliceRange& Range = Completion->Replacement.GetValue();
-        Start = FTextLocation(Range.Line, Range.Character);
-        End = FTextLocation(Range.EndLine, Range.EndCharacter);
-        const FString& Text = State->Document.GetText();
-        if (Range.EndLine < Range.Line || (Range.EndLine == Range.Line && Range.EndCharacter < Range.Character)
-            || !IsValidPosition(Text, Range.Line, Range.Character)
-            || !IsValidPosition(Text, Range.EndLine, Range.EndCharacter))
-        {
-            ClearCompletions();
-            State->DocumentMessage = LOCTEXT("InvalidCompletion", "The completion does not match the current text.");
-            return FReply::Handled();
-        }
+        Primary.Start = FTextLocation(Range.Line, Range.Character);
+        Primary.End = FTextLocation(Range.EndLine, Range.EndCharacter);
     }
     else
     {
-        FString LineText;
-        CodeText->GetCurrentTextLine(LineText);
-        int32 Offset = FMath::Min(Start.GetOffset(), LineText.Len());
+        FStringView LineText;
+        if (!FindLine(Source, Cursor.GetLineIndex(), LineText))
+        {
+            return Reject();
+        }
+        int32 Offset = FMath::Min(Cursor.GetOffset(), LineText.Len());
         while (Offset > 0 && (FChar::IsAlnum(LineText[Offset - 1]) || LineText[Offset - 1] == TEXT('_')))
         {
             --Offset;
         }
-        Start = FTextLocation(Start.GetLineIndex(), Offset);
+        Primary.Start = FTextLocation(Cursor.GetLineIndex(), Offset);
+    }
+
+    if (!SetEditOffsets(Source, Primary))
+    {
+        return Reject();
+    }
+    const int32 PrimaryBegin = Primary.BeginOffset;
+    const int32 PrimaryEnd = Primary.EndOffset;
+    int32 CaretOffset = PrimaryBegin + Primary.Text.Len();
+    TArray<FCompletionEdit, TInlineAllocator<4>> Edits;
+    Edits.Add(MoveTemp(Primary));
+    const int32 GeneratedIncludeLine = Completion->AdditionalEdits.IsEmpty()
+        ? INDEX_NONE : FindGeneratedIncludeLine(Source, State->Document.GetPath());
+    for (const FCliceTextEdit& Additional : Completion->AdditionalEdits)
+    {
+        FCompletionEdit Edit{
+            FTextLocation(Additional.Line, Additional.Character),
+            FTextLocation(Additional.EndLine, Additional.EndCharacter), Additional.Text };
+        if (!SetEditOffsets(Source, Edit))
+        {
+            return Reject();
+        }
+        if (GeneratedIncludeLine != INDEX_NONE && Additional.Line > GeneratedIncludeLine
+            && Additional.Character == 0 && Edit.Start == Edit.End
+            && FStringView(Edit.Text).TrimStart().StartsWith(TEXT("#include ")))
+        {
+            // UHT requires the generated header to remain the last include.
+            Edit.Start = Edit.End = FTextLocation(GeneratedIncludeLine, 0);
+            if (!SetEditOffsets(Source, Edit))
+            {
+                return Reject();
+            }
+        }
+        if (Edit.BeginOffset < PrimaryBegin || (Edit.EndOffset == PrimaryBegin && PrimaryEnd > PrimaryBegin))
+        {
+            CaretOffset += Edit.Text.Len() - (Edit.EndOffset - Edit.BeginOffset);
+        }
+        Edits.Add(MoveTemp(Edit));
+    }
+    Edits.Sort([](const FCompletionEdit& Left, const FCompletionEdit& Right)
+    {
+        return Left.BeginOffset == Right.BeginOffset
+            ? Left.EndOffset < Right.EndOffset : Left.BeginOffset < Right.BeginOffset;
+    });
+    for (int32 Index = 1; Index < Edits.Num(); ++Index)
+    {
+        const FCompletionEdit& Previous = Edits[Index - 1];
+        const FCompletionEdit& Current = Edits[Index];
+        if (Previous.EndOffset > Current.BeginOffset
+            || (Previous.BeginOffset == Current.BeginOffset && Current.BeginOffset == Current.EndOffset))
+        {
+            return Reject();
+        }
     }
 
     ClearCompletions();
-    if (Start == End)
+    FString Updated = Edits.Num() > 1 ? Source : FString();
+    const SMultiLineEditableText::FScopedEditableTextTransaction Transaction(CodeText);
+    // Apply against the original ranges from the bottom up, preserving one undo entry.
+    for (int32 Index = Edits.Num() - 1; Index >= 0; --Index)
     {
-        CodeText->GoTo(Start);
+        const FCompletionEdit& Edit = Edits[Index];
+        if (Edit.Start == Edit.End)
+        {
+            CodeText->GoTo(Edit.Start);
+        }
+        else
+        {
+            CodeText->SelectText(Edit.Start, Edit.End);
+        }
+        CodeText->InsertTextAtCursor(Edit.Text);
+        if (Edits.Num() > 1)
+        {
+            Updated.RemoveAt(Edit.BeginOffset, Edit.EndOffset - Edit.BeginOffset, EAllowShrinking::No);
+            Updated.InsertAt(Edit.BeginOffset, Edit.Text);
+        }
     }
-    else
+    if (Edits.Num() > 1)
     {
-        CodeText->SelectText(Start, End);
+        CodeText->GoTo(LocationFromOffset(Updated, CaretOffset));
     }
-    CodeText->InsertTextAtCursor(Completion->InsertText);
     return FReply::Handled().SetUserFocus(CodeText.ToSharedRef());
 }
 
@@ -1208,7 +1500,12 @@ FReply SCppEditor::ToggleProblems()
 
 EVisibility SCppEditor::GetCompletionVisibility() const
 {
-    return State->Completions.IsEmpty() || !CodeText->HasKeyboardFocus() ? EVisibility::Collapsed : EVisibility::Visible;
+    if (State->Completions.IsEmpty() || !CodeText || !CodeText->HasKeyboardFocus())
+    {
+        return EVisibility::Collapsed;
+    }
+    const FMargin Placement = GetCompletionPlacement();
+    return Placement.Right > 0.f && Placement.Bottom > 0.f ? EVisibility::Visible : EVisibility::Collapsed;
 }
 
 FText SCppEditor::GetDocumentStatus() const

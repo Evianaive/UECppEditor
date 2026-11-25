@@ -22,6 +22,9 @@ const FString FixtureSource =
     TEXT("    return Probe.Value();\n")
     TEXT("}\n");
 
+const FString IncludePrefix = TEXT("#include \"Probe/Ex");
+const FString IndexedPrefix = TEXT("void Consume() { UECppIndexedPro");
+
 // Cursor positions count from zero. The completion is requested just after the dot.
 constexpr int32 IncludeCharacter = 10;
 constexpr int32 UseLine = 3;
@@ -36,25 +39,37 @@ bool WriteUtf8(const FString& Text, const FString& Path)
 
 bool WriteFixture(const FString& Directory, const FString& Source, const FString& Header, const FString& Compiler)
 {
-    if (!IFileManager::Get().MakeDirectory(*Directory, true)
+    const FString ProbeDirectory = Directory / TEXT("Probe");
+    const FString Provider = Directory / TEXT("Provider.cpp");
+    if (!IFileManager::Get().MakeDirectory(*ProbeDirectory, true)
         || !WriteUtf8(FixtureSource, Source)
         || !WriteUtf8(TEXT("#pragma once\nstruct FProbe {\n    int Value() const { return 4; }\n};\n"), Header)
-        || !WriteUtf8(TEXT("[[rules]]\nbackground_index = false\n"), Directory / TEXT("clice.toml")))
+        || !WriteUtf8(TEXT("#pragma once\nstruct UECppIndexedProbe { int Value; };\n"),
+            ProbeDirectory / TEXT("ExternalProbe.hpp"))
+        || !WriteUtf8(TEXT("#include \"Probe/ExternalProbe.hpp\"\nUECppIndexedProbe ExportProbe() { return {}; }\n"),
+            Provider)
+        || !WriteUtf8(TEXT("[workers]\nbackground_delay_ms = 0\n\n[[rules]]\nbackground_index = true\n"),
+            Directory / TEXT("clice.toml")))
     {
         return false;
     }
 
-    const TSharedRef<FJsonObject> Entry = MakeShared<FJsonObject>();
-    Entry->SetStringField(TEXT("directory"), Directory);
-    Entry->SetStringField(TEXT("file"), Source);
-    Entry->SetArrayField(TEXT("arguments"), {
-        MakeShared<FJsonValueString>(Compiler),
-        MakeShared<FJsonValueString>(TEXT("/nologo")),
-        MakeShared<FJsonValueString>(TEXT("/std:c++20")),
-        MakeShared<FJsonValueString>(TEXT("/c")),
-        MakeShared<FJsonValueString>(Source)
-    });
-    const TArray<TSharedPtr<FJsonValue>> Entries = {MakeShared<FJsonValueObject>(Entry)};
+    TArray<TSharedPtr<FJsonValue>> Entries;
+    for (const FString& File : {Source, Provider})
+    {
+        const TSharedRef<FJsonObject> Entry = MakeShared<FJsonObject>();
+        Entry->SetStringField(TEXT("directory"), Directory);
+        Entry->SetStringField(TEXT("file"), File);
+        Entry->SetArrayField(TEXT("arguments"), {
+            MakeShared<FJsonValueString>(Compiler),
+            MakeShared<FJsonValueString>(TEXT("/nologo")),
+            MakeShared<FJsonValueString>(TEXT("/std:c++20")),
+            MakeShared<FJsonValueString>(TEXT("/I") + Directory),
+            MakeShared<FJsonValueString>(TEXT("/c")),
+            MakeShared<FJsonValueString>(File)
+        });
+        Entries.Add(MakeShared<FJsonValueObject>(Entry));
+    }
     FString Database;
     const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Database);
     return FJsonSerializer::Serialize(Entries, Writer)
@@ -187,8 +202,63 @@ public:
             if (FPlatformTime::Seconds() >= Deadline)
             {
                 Test.TestEqual(TEXT("The obsolete definition reply is not delivered"), DefinitionReplies, 1);
-                Client.Stop();
-                WaitFor(EPhase::Stop);
+                Client.ChangeDocument(IncludePrefix + TEXT("\nvoid Consume() {}\n"));
+                Completions.Reset();
+                if (!Client.RequestCompletion(0, IncludePrefix.Len()))
+                {
+                    return Fail(TEXT("Could not request quoted include completion"));
+                }
+                WaitFor(EPhase::IncludeCompletion);
+            }
+            break;
+
+        case EPhase::IncludeCompletion:
+            if (Completions.IsSet())
+            {
+                const bool bFound = Completions->ContainsByPredicate([](const FCliceCompletion& Completion)
+                {
+                    return Completion.Label == TEXT("ExternalProbe.hpp")
+                        && Completion.InsertText == TEXT("ExternalProbe.hpp\"")
+                        && Completion.Replacement.IsSet() && Completion.Replacement->Line == 0
+                        && Completion.Replacement->Character == IncludePrefix.Len() - 2
+                        && Completion.Replacement->EndLine == 0
+                        && Completion.Replacement->EndCharacter == IncludePrefix.Len();
+                });
+                Test.TestTrue(TEXT("Quoted header completion replaces Ex and inserts the closing quote"), bFound);
+
+                Client.ChangeDocument(IndexedPrefix + TEXT("; }\n"));
+                if (!RequestIndexedCompletion())
+                {
+                    return Fail(TEXT("Could not request indexed symbol completion"));
+                }
+                WaitFor(EPhase::IndexedCompletion);
+            }
+            break;
+
+        case EPhase::IndexedCompletion:
+            if (Completions.IsSet())
+            {
+                const FCliceCompletion* Indexed = Completions->FindByPredicate([](const FCliceCompletion& Completion)
+                {
+                    return Completion.Label == TEXT("UECppIndexedProbe");
+                });
+                if (Indexed)
+                {
+                    Test.TestEqual(TEXT("Indexed completion inserts the external symbol"), Indexed->InsertText,
+                        FString(TEXT("UECppIndexedProbe")));
+                    const bool bHasInclude = Indexed->AdditionalEdits.ContainsByPredicate([](const FCliceTextEdit& Edit)
+                    {
+                        return Edit.Line == 0 && Edit.Character == 0 && Edit.EndLine == 0 && Edit.EndCharacter == 0
+                            && Edit.Text == TEXT("#include \"Probe/ExternalProbe.hpp\"\n");
+                    });
+                    Test.TestTrue(TEXT("Indexed completion decodes the additional include edit at 0:0"), bHasInclude);
+                    Client.Stop();
+                    WaitFor(EPhase::Stop);
+                }
+                else if (FPlatformTime::Seconds() >= NextIndexedRequestAt && !RequestIndexedCompletion())
+                {
+                    return Fail(TEXT("Could not retry completion while clice indexes Provider.cpp"));
+                }
             }
             break;
 
@@ -207,6 +277,8 @@ private:
         Definition,
         Completion,
         DrainObsoleteReply,
+        IncludeCompletion,
+        IndexedCompletion,
         Stop
     };
 
@@ -214,6 +286,14 @@ private:
     {
         Phase = NextPhase;
         Deadline = FPlatformTime::Seconds() + Seconds;
+    }
+
+    bool RequestIndexedCompletion()
+    {
+        // The server only offers the external symbol after the provider enters its index.
+        Completions.Reset();
+        NextIndexedRequestAt = FPlatformTime::Seconds() + 0.25;
+        return Client.RequestCompletion(0, IndexedPrefix.Len());
     }
 
     bool Fail(const FString& Reason)
@@ -235,6 +315,7 @@ private:
     TOptional<TArray<FCliceCompletion>> Completions;
     EPhase Phase = EPhase::Start;
     double Deadline = 0.0;
+    double NextIndexedRequestAt = 0.0;
     int32 DefinitionReplies = 0;
 };
 }

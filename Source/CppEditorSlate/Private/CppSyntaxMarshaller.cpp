@@ -597,29 +597,200 @@ bool IsSameSource(FStringView LayoutText, FStringView NormalizedText)
     }
     return Offset == NormalizedText.Len();
 }
+
+struct FSourcePosition
+{
+    int32 Line = 0;
+    int32 Column = 0;
+};
+
+FSourcePosition AdvancePosition(FStringView Text, int32 Begin, int32 End, FSourcePosition Position = {})
+{
+    for (int32 Index = Begin; Index < End; ++Index)
+    {
+        if (Text[Index] == TEXT('\n'))
+        {
+            ++Position.Line;
+            Position.Column = 0;
+        }
+        else
+        {
+            ++Position.Column;
+        }
+    }
+    return Position;
+}
+
+int32 FindLineStart(FStringView Text, int32 Position)
+{
+    while (Position > 0 && Text[Position - 1] != TEXT('\n'))
+    {
+        --Position;
+    }
+    return Position;
+}
+
+bool TouchesPreprocessorDirective(FStringView Text, int32 Begin, int32 End)
+{
+    int32 Start = FindLineStart(Text, Begin);
+    while (Start >= 2 && Text[Start - 2] == TEXT('\\'))
+    {
+        Start = FindLineStart(Text, Start - 1);
+    }
+    for (int32 Index = Start; Index < Text.Len() && Index <= End;)
+    {
+        while (Index < Text.Len() && Text[Index] != TEXT('\n') && FChar::IsWhitespace(Text[Index]))
+        {
+            ++Index;
+        }
+        if (Index < Text.Len() && Text[Index] == TEXT('#'))
+        {
+            return true;
+        }
+        while (Index < Text.Len() && Text[Index] != TEXT('\n'))
+        {
+            ++Index;
+        }
+        ++Index;
+    }
+    return false;
+}
+
+int32 LexicalStyleAt(const FTokens& Tokens, int32 Offset, int32& Index)
+{
+    while (Index < Tokens.Num() && Tokens[Index].End <= Offset)
+    {
+        ++Index;
+    }
+    return Index < Tokens.Num() && Tokens[Index].Begin <= Offset
+        ? static_cast<int32>(Tokens[Index].Syntax) : INDEX_NONE;
+}
+
+bool JoinsIdentifier(FStringView Line, int32 Begin, int32 End)
+{
+    return (Begin > 0 && IsIdentifierPart(Line[Begin - 1]) && IsIdentifierPart(Line[Begin])) ||
+        (End < Line.Len() && IsIdentifierPart(Line[End - 1]) && IsIdentifierPart(Line[End]));
+}
 }
 
 bool FCppSyntaxMarshaller::SetSemanticTokens(const TArray<FCliceSemanticToken>& Tokens, const FString& Source)
 {
-    if (Tokens.IsEmpty() && SemanticTokens.IsEmpty())
+    TArray<FStyledSemanticToken> Incoming;
+    Incoming.Reserve(Tokens.Num());
+    for (const FCliceSemanticToken& Token : Tokens)
+    {
+        const CppSyntax::ESyntax Style = CppSyntax::ClassifySemanticToken(Token);
+        if (Style != CppSyntax::ESyntax::Plain && Token.Line >= 0 && Token.Character >= 0 && Token.Length > 0
+            && Token.Length <= MAX_int32 - Token.Character)
+        {
+            Incoming.Add({Token.Line, Token.Character, Token.Length, static_cast<uint8>(Style)});
+        }
+    }
+    Incoming.StableSort([](const FStyledSemanticToken& Left, const FStyledSemanticToken& Right)
+    {
+        return Left.Line == Right.Line ? Left.Character < Right.Character : Left.Line < Right.Line;
+    });
+
+    bool bSameHighlights = Incoming.Num() == SemanticTokens.Num()
+        && (Incoming.IsEmpty() || SemanticSource.Equals(Source, ESearchCase::CaseSensitive));
+    for (int32 Index = 0; bSameHighlights && Index < Incoming.Num(); ++Index)
+    {
+        const FStyledSemanticToken& Current = SemanticTokens[Index];
+        const FStyledSemanticToken& Updated = Incoming[Index];
+        bSameHighlights = Updated.Line == Current.Line && Updated.Character == Current.Character
+            && Updated.Length == Current.Length && Updated.Style == Current.Style;
+    }
+    bRemappedSemanticTokens = false;
+    if (bSameHighlights)
     {
         return false;
     }
 
-    SemanticTokens = Tokens;
-    SemanticTokens.StableSort([](const FCliceSemanticToken& Left, const FCliceSemanticToken& Right)
-    {
-        return Left.Line == Right.Line ? Left.Character < Right.Character : Left.Line < Right.Line;
-    });
-    SemanticSource = Tokens.IsEmpty() ? FString() : Source;
+    SemanticTokens = MoveTemp(Incoming);
+    SemanticSource = SemanticTokens.IsEmpty() ? FString() : Source;
     MakeDirty();
     return true;
+}
+
+void FCppSyntaxMarshaller::RemapSemanticTokens(const FString& SourceString)
+{
+    using namespace CppSyntax;
+
+    if (SemanticTokens.IsEmpty() || IsSameSource(SourceString, SemanticSource))
+    {
+        return;
+    }
+
+    FString NewSource = SourceString;
+    NewSource.ReplaceInline(TEXT("\r\n"), TEXT("\n"), ESearchCase::CaseSensitive);
+    NewSource.ReplaceInline(TEXT("\r"), TEXT("\n"), ESearchCase::CaseSensitive);
+
+    // Slate gives the marshaller a snapshot even for Undo and IME edits. Use the unchanged
+    // prefix and suffix, and conservatively discard the intervening span for compound edits.
+    int32 Begin = 0;
+    const int32 ShorterLength = FMath::Min(SemanticSource.Len(), NewSource.Len());
+    while (Begin < ShorterLength && SemanticSource[Begin] == NewSource[Begin])
+    {
+        ++Begin;
+    }
+    int32 OldEnd = SemanticSource.Len();
+    int32 NewEnd = NewSource.Len();
+    while (OldEnd > Begin && NewEnd > Begin && SemanticSource[OldEnd - 1] == NewSource[NewEnd - 1])
+    {
+        --OldEnd;
+        --NewEnd;
+    }
+
+    const FSourcePosition Start = AdvancePosition(SemanticSource, 0, Begin);
+    const FSourcePosition OldFinish = AdvancePosition(SemanticSource, Begin, OldEnd, Start);
+    const FSourcePosition NewFinish = AdvancePosition(NewSource, Begin, NewEnd, Start);
+    const bool bChangedDirective = TouchesPreprocessorDirective(SemanticSource, Begin, OldEnd)
+        || TouchesPreprocessorDirective(NewSource, Begin, NewEnd);
+
+    for (FStyledSemanticToken& Token : SemanticTokens)
+    {
+        if (bChangedDirective && Token.Style == static_cast<uint8>(ESyntax::Inactive))
+        {
+            Token.Length = 0;
+            continue;
+        }
+
+        if (Token.Line < Start.Line || (Token.Line == Start.Line && Token.Character + Token.Length <= Start.Column))
+        {
+            if (Token.Line == Start.Line && Token.Character + Token.Length == Start.Column
+                && Token.Style == static_cast<uint8>(ESyntax::OverloadedOperator))
+            {
+                Token.Length = 0;
+            }
+            continue;
+        }
+        if (Token.Line < OldFinish.Line || (Token.Line == OldFinish.Line && Token.Character < OldFinish.Column))
+        {
+            Token.Length = 0;
+            continue;
+        }
+
+        if (Token.Line == OldFinish.Line)
+        {
+            if (Token.Character == OldFinish.Column && Token.Style == static_cast<uint8>(ESyntax::OverloadedOperator))
+            {
+                Token.Length = 0;
+                continue;
+            }
+            Token.Character += NewFinish.Column - OldFinish.Column;
+        }
+        Token.Line += NewFinish.Line - OldFinish.Line;
+    }
+    SemanticTokens.RemoveAll([](const FStyledSemanticToken& Token) { return Token.Length <= 0; });
+    SemanticSource = SemanticTokens.IsEmpty() ? FString() : MoveTemp(NewSource);
+    bRemappedSemanticTokens = true;
 }
 
 void FCppSyntaxMarshaller::SetText(const FString& SourceString, FTextLayout& TargetTextLayout)
 {
     using namespace CppSyntax;
 
+    RemapSemanticTokens(SourceString);
     const FTextBlockStyle& DefaultStyle = static_cast<FSlateTextLayout&>(TargetTextLayout).GetDefaultTextStyle();
     TArray<FTextBlockStyle, TInlineAllocator<UE_ARRAY_COUNT(StyleSpecs)>> Styles;
     for (const FSyntaxStyle& Spec : StyleSpecs)
@@ -637,7 +808,6 @@ void FCppSyntaxMarshaller::SetText(const FString& SourceString, FTextLayout& Tar
     TArray<FTextRange> ReflectionRanges;
     TArray<FCppReflectionInvocation> Invocations;
     FindReflectionSyntaxRanges(SourceString, ReflectionRanges, Invocations);
-    const bool bUseSemantics = !SemanticTokens.IsEmpty() && IsSameSource(SourceString, SemanticSource);
 
     FCppLexer Lexer;
     FTokens Tokens;
@@ -659,19 +829,37 @@ void FCppSyntaxMarshaller::SetText(const FString& SourceString, FTextLayout& Tar
 
         Overlay.Reset();
         Inactive.Reset();
-        while (bUseSemantics && SemanticIndex < SemanticTokens.Num() && SemanticTokens[SemanticIndex].Line <= LineIndex)
+        int32 LexicalIndex = 0;
+        while (SemanticIndex < SemanticTokens.Num() && SemanticTokens[SemanticIndex].Line <= LineIndex)
         {
-            const FCliceSemanticToken& Token = SemanticTokens[SemanticIndex++];
-            if (Token.Line != LineIndex || Token.Character < 0 || Token.Character >= LineRange.Len() || Token.Length <= 0)
+            FStyledSemanticToken& Token = SemanticTokens[SemanticIndex++];
+            if (Token.Line != LineIndex || Token.Character >= LineRange.Len() || Token.Length > LineRange.Len() - Token.Character)
             {
+                Token.Length = 0;
                 continue;
             }
-            const ESyntax Syntax = ClassifySemanticToken(Token);
-            if (Syntax != ESyntax::Plain)
+
+            const ESyntax Syntax = static_cast<ESyntax>(Token.Style);
+            const int32 End = Token.Character + Token.Length;
+            const int32 FirstLexicalStyle = LexicalStyleAt(Tokens, Token.Character, LexicalIndex);
+            const int32 LastLexicalStyle = LexicalStyleAt(Tokens, End - 1, LexicalIndex);
+            if (bRemappedSemanticTokens)
             {
-                const int32 End = Token.Character + FMath::Min(Token.Length, LineRange.Len() - Token.Character);
-                AddToken(Syntax == ESyntax::Inactive ? Inactive : Overlay, Token.Character, End, Syntax);
+                const int32 PlainStyle = static_cast<int32>(ESyntax::Plain);
+                const int32 ExpectedFirst = Token.FirstLexicalStyle == INDEX_NONE ? PlainStyle : Token.FirstLexicalStyle;
+                const int32 ExpectedLast = Token.LastLexicalStyle == INDEX_NONE ? PlainStyle : Token.LastLexicalStyle;
+                const bool bChangedContext = FirstLexicalStyle != ExpectedFirst || LastLexicalStyle != ExpectedLast;
+                const bool bMergedIdentifier = Syntax != ESyntax::Inactive && Syntax != ESyntax::OverloadedOperator
+                    && JoinsIdentifier(FStringView(*Line), Token.Character, End);
+                if (bChangedContext || bMergedIdentifier)
+                {
+                    Token.Length = 0;
+                    continue;
+                }
             }
+            Token.FirstLexicalStyle = FirstLexicalStyle;
+            Token.LastLexicalStyle = LastLexicalStyle;
+            AddToken(Syntax == ESyntax::Inactive ? Inactive : Overlay, Token.Character, End, Syntax);
         }
         Macros.Reset();
         while (MacroIndex < Invocations.Num() && Invocations[MacroIndex].Name.BeginIndex < LineRange.EndIndex)
@@ -721,6 +909,14 @@ void FCppSyntaxMarshaller::SetText(const FString& SourceString, FTextLayout& Tar
         }
         Lines.Emplace(MoveTemp(Line), MoveTemp(Runs));
         Tokens.Reset();
+    }
+    SemanticTokens.RemoveAll([LineCount = LineRanges.Num()](const FStyledSemanticToken& Token)
+    {
+        return Token.Length <= 0 || Token.Line >= LineCount;
+    });
+    if (SemanticTokens.IsEmpty())
+    {
+        SemanticSource.Reset();
     }
     TargetTextLayout.AddLines(Lines);
 }
