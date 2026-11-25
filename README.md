@@ -13,6 +13,41 @@ UE 5.9 的独立 Win64 C++ 编辑器插件。UE Editor 标签页和独立 Slate 
 
 编辑器模块独立于 UE 的 `CodeEditor` 插件。clice 使用自己的工作进程及 Clang 分析缓存，UBT 仍负责解释 `.Build.cs` 和 `.Target.cs`、生成项目构建上下文。两个宿主都可以在 UI 中输入 workspace 和 `clice.exe` 路径。clice 使用所选工程的编译数据库，并将打开文件的未保存文本放在 LSP 文档会话中。 [clice 启动方式](https://docs.clice.io/clice/cli/overview) · [LSP 规范](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/)
 
+## 代码架构
+
+两个宿主都通过 `CppEditorSlate` 创建 `SCppEditor`。UE Editor 使用 `SDockTab`，独立 Program 使用 `SWindow`。打开和保存文件、处理输入、应用补全及跳转由共享控件协调。 [UE Editor 入口](Source/CppEditorEditor/Private/CppEditorEditorModule.cpp) · [Program 入口](Programs/UECppEditorApp/Source/UECppEditorApp/Private/UECppEditorApp.cpp)
+
+```mermaid
+classDiagram
+    direction TB
+    class ProgramEntry["UECppEditorApp 入口函数"]
+    class EditorState["SCppEditor::FState"]
+    class CliceImpl["FCliceClient::FImpl"]
+    class CliceProcess["clice.exe 外部进程"]
+
+    FCppEditorEditorModule ..> SCppEditor : 放入 SDockTab
+    ProgramEntry ..> SCppEditor : 放入 SWindow
+
+    SCppEditor *-- EditorState : 编辑会话
+    SCppEditor ..> SCppEditorFilePicker : Ctrl+P 打开文件
+    EditorState *-- FCppEditorDocument : 当前文档
+    EditorState *-- FCliceClient : 语言服务客户端
+    EditorState o-- SCppEditorViewport : 视口
+    EditorState o-- FCppSyntaxMarshaller : 着色
+
+    SCppEditorViewport o-- SCppCodeText : 文本控件
+    SCppCodeText --|> SMultiLineEditableText
+    SCppCodeText ..> FCppSyntaxMarshaller : 生成带样式的文本段
+    FCppSyntaxMarshaller *-- FCppLexicalCache : 按行缓存词法结果
+
+    FCliceClient *-- CliceImpl : 协议与进程实现
+    CliceImpl ..> CliceProcess : stdio LSP
+```
+
+- `SCppEditor::FState` 保存当前文件、切走后仍需保留的未保存草稿、跳转历史、诊断和补全候选。视口使用 Slate 的文本布局来画行号和诊断标记。 [会话状态](Source/CppEditorSlate/Private/SCppEditor.cpp) · [视口](Source/CppEditorSlate/Private/SCppEditorViewport.cpp)
+- `FCppEditorDocument` 管理单个文件的缓冲区和磁盘读写。`FCliceClient` 管理进程、文档版本、请求和响应，把语义结果交回控件。 [文档](Source/CppEditorCore/Private/CppEditorDocument.cpp) · [语言服务](Source/CppEditorCore/Private/CliceClient.cpp)
+- `FCppSyntaxMarshaller` 合并本地词法、clice 语义和 UE 反射样式，生成 Slate 的 `FSlateTextRun`。 [高亮实现](Source/CppEditorSlate/Private/CppSyntaxMarshaller.cpp)
+
 ## 在 UE Editor 中使用
 
 1. 准备一个 UE 5.9 Win64 C++ 工程和对应的 Visual Studio 2022 C++ 工具链。将本仓库放到工程的 `Plugins/UECppEditor`，使 `UECppEditor.uplugin` 位于该目录的根部。
