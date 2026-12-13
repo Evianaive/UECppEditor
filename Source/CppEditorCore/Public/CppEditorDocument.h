@@ -10,6 +10,9 @@ public:
 	bool Load(const FString& AbsolutePath, FString& Error);
 	bool Save(FString& Error);
 
+	/** Bind a host-owned draft. Disk reads and writes stay with the owner. */
+	void SetHostBuffer(const FString& AbsolutePath, const FString& Draft, const FString& Saved);
+
 	void SetText(const FString& NewText);
 	const FString& GetText() const { return Text; }
 	const FString& GetPath() const { return Path; }
@@ -22,4 +25,5 @@ private:
 	FString LineEnding = TEXT("\n");
 	TArray<uint8> SavedBytes;
 	bool bHasUtf8Bom = false;
+	bool bHostBuffer = false;
 };

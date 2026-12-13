@@ -105,12 +105,28 @@ bool FCppEditorDocument::Load(const FString& AbsolutePath, FString& Error)
 	SavedText = Text;
 	SavedBytes = MoveTemp(Bytes);
 	bHasUtf8Bom = bNewBom;
+	bHostBuffer = false;
 	return true;
+}
+
+void FCppEditorDocument::SetHostBuffer(const FString& AbsolutePath, const FString& Draft, const FString& Saved)
+{
+	Path = AbsolutePath;
+	SetText(Draft);
+	SavedText = Saved;
+	NormalizeLineEndings(SavedText);
+	SavedBytes.Reset();
+	bHostBuffer = true;
 }
 
 bool FCppEditorDocument::Save(FString& Error)
 {
 	Error.Reset();
+	if (bHostBuffer)
+	{
+		Error = TEXT("Save this draft through its asset editor.");
+		return false;
+	}
 	if (Path.IsEmpty())
 	{
 		Error = TEXT("Open a source file before saving.");

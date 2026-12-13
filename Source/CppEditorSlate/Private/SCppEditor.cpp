@@ -8,6 +8,7 @@
 #include "Misc/FileHelper.h"
 #endif
 #include "CppEditorDocument.h"
+#include "CppEditorHost.h"
 #include "CppSyntaxMarshaller.h"
 #include "SCppEditorFilePicker.h"
 #include "SCppEditorViewport.h"
@@ -37,6 +38,7 @@
 #include "Widgets/Views/STableRow.h"
 
 #define LOCTEXT_NAMESPACE "CppEditorSlate"
+DEFINE_LOG_CATEGORY_STATIC(LogCppEditorNavigation, Log, All);
 
 namespace
 {
@@ -412,6 +414,7 @@ FLinearColor SeverityColor(int32 Severity)
 
 struct SCppEditor::FState
 {
+    TSharedPtr<FCppEditorHost> Host;
     FCppEditorDocument Document;
     TMap<FString, FRetainedDocument> RetainedDocuments;
     FCliceClient Client;
@@ -451,6 +454,7 @@ SCppEditor::~SCppEditor()
 
 void SCppEditor::Construct(const FArguments& InArgs)
 {
+    State->Host = InArgs._Host;
     State->Client.OnStatus.BindSP(this, &SCppEditor::OnServerStatus);
     State->Client.OnDiagnostics.BindSP(this, &SCppEditor::OnDiagnostics);
     State->Client.OnCompletions.BindSP(this, &SCppEditor::OnCompletions);
@@ -463,7 +467,11 @@ void SCppEditor::Construct(const FArguments& InArgs)
         SNew(SVerticalBox)
         + SVerticalBox::Slot().AutoHeight()
         [
-            BuildToolbar(InArgs)
+            SNew(SBox)
+            .Visibility(State->Host ? EVisibility::Collapsed : EVisibility::Visible)
+            [
+                BuildToolbar(InArgs)
+            ]
         ]
         + SVerticalBox::Slot().FillHeight(1.f).Padding(6.f, 0.f)
         [
@@ -479,6 +487,7 @@ void SCppEditor::Construct(const FArguments& InArgs)
         + SVerticalBox::Slot().AutoHeight().Padding(6.f, 3.f)
         [
             SNew(SHorizontalBox)
+            .Visibility(State->Host && InArgs._CliceExecutable.IsEmpty() ? EVisibility::Collapsed : EVisibility::Visible)
             + SHorizontalBox::Slot().FillWidth(1.f)
             [
                 SNew(STextBlock).Text(this, &SCppEditor::GetDocumentStatus)
@@ -497,7 +506,7 @@ void SCppEditor::Construct(const FArguments& InArgs)
         ]
     ];
 
-    if (!InArgs._InitialFile.IsEmpty())
+    if (!State->Host && !InArgs._InitialFile.IsEmpty())
     {
         OpenFile(InArgs._InitialFile);
     }
@@ -740,6 +749,22 @@ bool SCppEditor::NavigateTo(const FString& Path, int32 Line, int32 Column, bool 
     FPaths::CollapseRelativeDirectories(AbsolutePath);
     const FNavigationPoint Previous{ State->Document.GetPath(), CodeText->GetCursorLocation() };
     const bool bDifferentFile = !FPaths::IsSamePath(Previous.Path, AbsolutePath);
+    if (bDifferentFile && State->Host)
+    {
+        // A definition may live in another asset or in a read-only UE
+        // header. Only the host may choose which document becomes editable.
+        const bool bOpened = State->Host->OnNavigate.IsBound() &&
+            State->Host->OnNavigate.Execute(AbsolutePath, Line, Column);
+        UE_LOG(LogCppEditorNavigation, Verbose, TEXT("Host %s -> %s current=%s opened=%d history=%d"),
+            *Previous.Path, *AbsolutePath, *State->Document.GetPath(), bOpened, bRecordHistory);
+        if (bOpened && bRecordHistory && !Previous.Path.IsEmpty() &&
+            FPaths::IsSamePath(State->Document.GetPath(), AbsolutePath))
+        {
+            PushNavigationPoint(State->BackHistory, Previous);
+            State->ForwardHistory.Reset();
+        }
+        return bOpened;
+    }
     if (bDifferentFile)
     {
         const FString Key = DocumentKey(AbsolutePath);
@@ -790,6 +815,8 @@ bool SCppEditor::NavigateTo(const FString& Path, int32 Line, int32 Column, bool 
 
 void SCppEditor::NavigateHistory(bool bForward)
 {
+    UE_LOG(LogCppEditorNavigation, Verbose, TEXT("Navigation history forward=%d available=%d/%d"),
+        bForward, State->BackHistory.Num(), State->ForwardHistory.Num());
     TArray<FNavigationPoint>& From = bForward ? State->ForwardHistory : State->BackHistory;
     TArray<FNavigationPoint>& To = bForward ? State->BackHistory : State->ForwardHistory;
     const FNavigationPoint Previous{ State->Document.GetPath(), CodeText->GetCursorLocation() };
@@ -830,6 +857,10 @@ void SCppEditor::ShowFilePicker()
 
 bool SCppEditor::SaveDocument()
 {
+    if (State->Host)
+    {
+        return State->Host->OnSave.IsBound() && State->Host->OnSave.Execute();
+    }
     FString Error;
     if (!State->Document.Save(Error))
     {
@@ -845,6 +876,10 @@ bool SCppEditor::SaveDocument()
 
 bool SCppEditor::HasUnsavedChanges() const
 {
+    if (State->Host && State->Host->HasUnsavedChanges.IsBound())
+    {
+        return State->Host->HasUnsavedChanges.Execute();
+    }
     return IsCurrentDocumentDirty() || !State->RetainedDocuments.IsEmpty();
 }
 
@@ -855,6 +890,10 @@ bool SCppEditor::IsCurrentDocumentDirty() const
 
 bool SCppEditor::ConfirmClose()
 {
+    if (State->Host)
+    {
+        return !HasUnsavedChanges();
+    }
     if (!HasUnsavedChanges())
     {
         return true;
@@ -897,6 +936,63 @@ FString SCppEditor::GetWorkspacePath() const
     return FPaths::ConvertRelativePathToFull(Workspace.IsEmpty() ? FPaths::ProjectDir() : Workspace);
 }
 
+void SCppEditor::ShowHostBuffer(const FString& AbsolutePath, const FString& Draft, const FString& Saved)
+{
+    check(State->Host);
+    FlushChanges();
+    // A diagnostic in the visible file should move the caret without
+    // destroying the active text widget and its undo stack.
+    const bool bSameView = HasDocument() && !AbsolutePath.IsEmpty() &&
+        FPaths::IsSamePath(AbsolutePath, State->Document.GetPath()) &&
+        State->Document.GetText().Equals(Draft, ESearchCase::CaseSensitive);
+    const bool bRetain = HasDocument() && IsCurrentDocumentDirty() &&
+        !FPaths::IsSamePath(AbsolutePath, State->Document.GetPath());
+    State->Document.SetHostBuffer(AbsolutePath, Draft, Saved);
+    if (!bSameView)
+    {
+        ShowDocument(bRetain);
+    }
+}
+
+void SCppEditor::ForgetHostBuffer(const FString& AbsolutePath)
+{
+    check(State->Host);
+    State->Client.CloseDocument(AbsolutePath);
+    if (HasDocument() && FPaths::IsSamePath(AbsolutePath, State->Document.GetPath()))
+    {
+        State->PendingChangeTime.Reset();
+        State->Document.SetHostBuffer(FString(), FString(), FString());
+        ShowDocument();
+    }
+}
+
+void SCppEditor::NotifyHostSaved(const FString& AbsolutePath)
+{
+    check(State->Host);
+    const bool bCurrent = FPaths::IsSamePath(State->Document.GetPath(), AbsolutePath);
+    if (bCurrent)
+    {
+        FlushChanges();
+        const FString Saved = State->Document.GetText();
+        State->Document.SetHostBuffer(AbsolutePath, Saved, Saved);
+    }
+    State->Client.DocumentSaved(AbsolutePath);
+    if (!bCurrent)
+    {
+        State->Client.CloseDocument(AbsolutePath);
+    }
+}
+
+bool SCppEditor::IsLanguageServerReady() const
+{
+    return State->Client.IsReady();
+}
+
+void SCppEditor::GoToDefinition()
+{
+    RequestDefinition(CodeText->GetCursorLocation());
+}
+
 void SCppEditor::ShowDocument(bool bKeepPreviousOpen)
 {
     ClearCompletions();
@@ -917,7 +1013,14 @@ void SCppEditor::ShowDocument(bool bKeepPreviousOpen)
             FocusCode();
         }
     }
-    State->Client.OpenDocument(State->Document.GetPath(), State->Document.GetText(), bKeepPreviousOpen);
+    if (HasDocument())
+    {
+        State->Client.OpenDocument(State->Document.GetPath(), State->Document.GetText(), bKeepPreviousOpen);
+    }
+    else
+    {
+        State->Client.CloseDocument();
+    }
 }
 
 void SCppEditor::OnCodeChanged(const FText& Text)
@@ -928,6 +1031,10 @@ void SCppEditor::OnCodeChanged(const FText& Text)
     }
 
     State->Document.SetText(Text.ToString());
+    if (State->Host)
+    {
+        State->Host->OnTextChanged.ExecuteIfBound(Text);
+    }
     State->DocumentMessage = FText::GetEmpty();
     State->NavigationLocation.Reset();
     ClearCompletions();
@@ -1068,7 +1175,7 @@ FReply SCppEditor::OnReloadClicked()
 FReply SCppEditor::OnPreviewKeyDown(const FGeometry& Geometry, const FKeyEvent& Event)
 {
     const FKey Key = Event.GetKey();
-    if (Event.IsControlDown() && !Event.IsAltDown() && !Event.IsRepeat() && Key == EKeys::P)
+    if (!State->Host && Event.IsControlDown() && !Event.IsAltDown() && !Event.IsRepeat() && Key == EKeys::P)
     {
         ShowFilePicker();
         return FReply::Handled();
@@ -1081,8 +1188,16 @@ FReply SCppEditor::OnPreviewKeyDown(const FGeometry& Geometry, const FKeyEvent& 
     return SCompoundWidget::OnPreviewKeyDown(Geometry, Event);
 }
 
-FReply SCppEditor::OnCodeKeyDown(const FGeometry&, const FKeyEvent& Event)
+FReply SCppEditor::OnCodeKeyDown(const FGeometry& Geometry, const FKeyEvent& Event)
 {
+    if (State->Host && State->Host->OnKeyDown.IsBound())
+    {
+        FReply Reply = State->Host->OnKeyDown.Execute(Geometry, Event);
+        if (Reply.IsEventHandled())
+        {
+            return Reply;
+        }
+    }
     const FKey Key = Event.GetKey();
     if (Event.IsControlDown() && Key == EKeys::S)
     {
@@ -1095,7 +1210,7 @@ FReply SCppEditor::OnCodeKeyDown(const FGeometry&, const FKeyEvent& Event)
     }
     if (Key == EKeys::F12)
     {
-        RequestDefinition(CodeText->GetCursorLocation());
+        GoToDefinition();
         return FReply::Handled();
     }
     if (Key == EKeys::Escape && (State->CompletionLocation.IsSet() || State->AutomaticCompletion.IsSet()))

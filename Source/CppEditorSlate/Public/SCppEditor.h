@@ -10,6 +10,7 @@ class SEditableTextBox;
 class SMultiLineEditableText;
 class STableViewBase;
 struct FCliceCompletion;
+struct FCppEditorHost;
 struct FCliceDiagnostic;
 struct FCliceDocumentLink;
 struct FCliceLocation;
@@ -26,6 +27,7 @@ public:
         SLATE_ARGUMENT(FString, WorkspaceRoot)
         SLATE_ARGUMENT(FString, CliceExecutable)
         SLATE_ARGUMENT(FString, InitialFile)
+        SLATE_ARGUMENT(TSharedPtr<FCppEditorHost>, Host)
     SLATE_END_ARGS()
 
     SCppEditor();
@@ -37,6 +39,20 @@ public:
     bool SaveDocument();
     bool HasUnsavedChanges() const;
     bool ConfirmClose();
+    /** The host switches tabs and supplies the exact in-memory version, including new files. */
+    void ShowHostBuffer(const FString& AbsolutePath, const FString& Draft, const FString& Saved);
+    void NotifyHostSaved(const FString& AbsolutePath);
+    /** Drop a discarded draft from both the active and retained language-server documents. */
+    void ForgetHostBuffer(const FString& AbsolutePath);
+    TSharedPtr<SMultiLineEditableText> GetTextWidget() const { return CodeText; }
+    bool IsLanguageServerReady() const;
+    FText GetServerStatus() const;
+#if WITH_DEV_AUTOMATION_TESTS
+    // Unattended hosts do not paint the tab or drive Slate's active timers.
+    void TickLanguageServerForAutomation() { TickLanguageServer(0.0, 0.0f); }
+#endif
+    /** Same action as F12 for a host toolbar or command. Uses the current draft. */
+    void GoToDefinition();
     FReply OnPreviewKeyDown(const FGeometry& Geometry, const FKeyEvent& Event) override;
 
 private:
@@ -92,7 +108,6 @@ private:
     FReply JumpToDiagnostic(TSharedPtr<FCliceDiagnostic> Diagnostic);
     FReply ApplyCompletion(TSharedPtr<FCliceCompletion> Completion);
     FText GetDocumentStatus() const;
-    FText GetServerStatus() const;
     FText GetProblemsText() const;
     bool HasDocument() const;
     bool IsCurrentDocumentDirty() const;

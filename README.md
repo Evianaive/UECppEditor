@@ -167,6 +167,15 @@ SNew(SCppEditor)
     .InitialFile(InitialFile)
 ```
 
+### 在多文件资产中嵌入
+
+宿主已有标签、保存、关闭和冲突处理时，传入 `CppEditorHost.h` 的 `TSharedPtr<FCppEditorHost>`，使用 `.Host(Callbacks)`。示例见 UECling 的 `FClingTypedScriptEditor::CreateCodeView`。
+
+1. 用弱引用委托绑定 `OnTextChanged`、`HasUnsavedChanges`、`OnSave`、`OnNavigate` 和 `OnKeyDown`。宿主决定哪些文件可以编辑，以及一次保存如何处理多个草稿。
+2. 切换标签时调用 `ShowHostBuffer(绝对路径, 当前文本, 上次保存文本)`。新文件可以先用空的已保存文本。切换后重新取得 `GetTextWidget()`，避免把上一文件的撤销记录用于新文件。
+3. 保存成功后对每个已写入的文件调用 `NotifyHostSaved(绝对路径)`。宿主丢弃或移除文件时用 `ForgetHostBuffer` 关闭语言服务中保留的副本。宿主管理的文档不会从控件中直接写盘。
+4. `OnNavigate` 收到绝对路径和从 0 开始的行、列。宿主切换到对应草稿并定位后返回 true。配置 clice 后可用 F12 跳转，Alt+左、Alt+右在历史位置间移动。未配置 clice 仍可编辑和保存。
+
 ## 当前验证
 
 - Win64 clice `1.0.0+g92d26ad` 用实际 UE 5.9 Actor 翻译单元验证了 LSP 握手、UTF-16 增量同步、未保存诊断和 `FString::Len()` 的补全文本编辑。输入复用了 UBT 响应文件和 UHT 头，分析夹具去掉了继承的 UnrealEd SharedPCH 强制包含。clice 生成了自己的分析 PCH，磁盘源文件内容保持一致。
