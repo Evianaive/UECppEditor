@@ -1,5 +1,6 @@
 #include "CliceClient.h"
 #include "CliceSemanticTokens.h"
+#include "CompilationDatabase.h"
 
 #include "Containers/Queue.h"
 #include "Containers/StringConv.h"
@@ -13,6 +14,8 @@
 #include "HAL/UnrealMemory.h"
 #include "Logging/LogMacros.h"
 #include "Math/UnrealMathUtility.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
 #include "Misc/Paths.h"
 #include "Policies/CondensedJsonPrintPolicy.h"
 #include "Serialization/JsonSerializer.h"
@@ -146,6 +149,30 @@ TSharedRef<FJsonObject> Position(int32 Line, int32 Character)
     Value->SetNumberField(TEXT("character"), Character);
     return Value;
 }
+
+FString NormalizeDocumentPath(const FString& Path)
+{
+    FString Normalized = FPaths::ConvertRelativePathToFull(Path);
+    FPaths::NormalizeFilename(Normalized);
+    FPaths::CollapseRelativeDirectories(Normalized);
+    return Normalized;
+}
+
+struct FDocumentSnapshot
+{
+    FString Path;
+    FString Uri;
+    FString Text;
+    int32 Version = 0;
+    bool bAnnounced = false;
+
+    TSharedRef<FJsonObject> Identifier() const
+    {
+        const TSharedRef<FJsonObject> Result = MakeShared<FJsonObject>();
+        Result->SetStringField(TEXT("uri"), Uri);
+        return Result;
+    }
+};
 
 TSharedRef<FJsonObject> EntireTextRange(const FString& Text)
 {
@@ -362,12 +389,13 @@ public:
     void Stop();
     void Tick();
 
-    bool IsRunning() const { return State != EState::Stopped; }
+    bool IsRunning() const { return State != EState::Stopped || bWaitingForDatabase || bRestartServer; }
     bool IsReady() const { return State == EState::Ready; }
-    void OpenDocument(const FString& AbsolutePath, const FString& Text);
+    void OpenDocument(const FString& AbsolutePath, const FString& Text, bool bKeepPreviousOpen);
     void ChangeDocument(const FString& Text);
     void CloseDocument();
-    void DocumentSaved();
+    void CloseDocument(const FString& AbsolutePath);
+    void DocumentSaved(const FString& AbsolutePath);
     bool IsCompletionTriggerCharacter(const FString& Character) const;
     bool RequestCompletion(int32 Line, int32 Character, ECliceCompletionTrigger Trigger, const FString& TriggerCharacter);
     bool RequestDefinition(int32 Line, int32 Character);
@@ -384,6 +412,9 @@ private:
         Exiting
     };
 
+    bool StartServer();
+    void StopServer();
+    void TickServer();
     void ReleaseProcess(bool bTerminate);
     void Fail(const FString& Message);
     void Status(const FString& Message) { Owner.OnStatus.ExecuteIfBound(Message); }
@@ -392,11 +423,12 @@ private:
     void CancelDocumentRequests();
     void ScheduleAnalysis();
     void RequestAnalysis();
-    void AnnounceDocument();
+    bool AnnounceDocument(FDocumentSnapshot& Snapshot);
+    void NotifyDocumentClosed(const FDocumentSnapshot& Snapshot);
     bool Send(const TSharedRef<FJsonObject>& Message);
     bool Notify(const TCHAR* Method, const TSharedPtr<FJsonObject>& Params = nullptr);
     bool Request(const TCHAR* Method, int32 Id, const TSharedPtr<FJsonObject>& Params = nullptr);
-    TSharedRef<FJsonObject> Document() const;
+    TSharedRef<FJsonObject> Document() const { return ActiveDocument.Identifier(); }
     TArray<TSharedPtr<FJsonValue>> Folders() const;
     void ConsumeMessages();
     bool ReadHeader();
@@ -422,12 +454,14 @@ private:
     TArray<uint8> ErrorBytes;
     FString LastServerLog;
     FString RootPath;
-    FString DocumentPath;
-    FString DocumentUri;
-    FString DocumentText;
+    FString ExecutablePath;
+    FString DatabaseGeneration;
+    TUniquePtr<FCompilationDatabase> Database;
+    FDocumentSnapshot ActiveDocument;
+    TMap<FString, FDocumentSnapshot> RetainedDocuments;
     TArray<FString> CompletionTriggerCharacters;
     FCliceSemanticTokensLegend SemanticLegend;
-    int32 DocumentVersion = 0;
+    int32 NextDocumentVersion = 0;
     int32 ExpectedBodyBytes = INDEX_NONE;
     int32 SyncKind = 0;
     int32 RequestId = 0;
@@ -447,18 +481,23 @@ private:
     bool bSupportsDocumentLinks = false;
     bool bSendSave = false;
     bool bSendSaveText = false;
-    bool bAnnounced = false;
+    bool bWaitingForDatabase = false;
+    bool bRestartServer = false;
     double Deadline = 0.0;
     double AnalyzeAt = 0.0;
 };
 
 bool FCliceClient::FImpl::Start(const FString& Executable, const FString& WorkspaceRoot)
 {
+    Database.Reset();
+    DatabaseGeneration.Reset();
+    bWaitingForDatabase = false;
+    bRestartServer = false;
     ReleaseProcess(true);
     ClearResults();
 
 #if PLATFORM_WINDOWS
-    const FString ExecutablePath = FPaths::ConvertRelativePathToFull(Executable);
+    ExecutablePath = FPaths::ConvertRelativePathToFull(Executable);
     if (Executable.IsEmpty() || !FPaths::FileExists(ExecutablePath)
         || FPaths::GetCleanFilename(ExecutablePath).StartsWith(TEXT("ToDesk"), ESearchCase::IgnoreCase))
     {
@@ -467,6 +506,7 @@ bool FCliceClient::FImpl::Start(const FString& Executable, const FString& Worksp
     }
     RootPath = FPaths::ConvertRelativePathToFull(WorkspaceRoot);
     FPaths::NormalizeDirectoryName(RootPath);
+    FPaths::CollapseRelativeDirectories(RootPath);
     if (RootPath.Len() == 2 && RootPath[1] == ':')
     {
         RootPath.AppendChar('/');
@@ -477,6 +517,23 @@ bool FCliceClient::FImpl::Start(const FString& Executable, const FString& Worksp
         return false;
     }
 
+    if (FParse::Param(FCommandLine::Get(), TEXT("CppEditorManualDatabase")))
+    {
+        return StartServer();
+    }
+    Database = MakeUnique<FCompilationDatabase>(RootPath);
+    bWaitingForDatabase = true;
+    Status(TEXT("Checking the compilation database…"));
+    return true;
+#else
+    Status(TEXT("The clice transport is currently supported on Win64."));
+    return false;
+#endif
+}
+
+bool FCliceClient::FImpl::StartServer()
+{
+#if PLATFORM_WINDOWS
     void* ChildIn = nullptr;
     void* ChildOut = nullptr;
     void* ChildErr = nullptr;
@@ -556,12 +613,19 @@ bool FCliceClient::FImpl::Start(const FString& Executable, const FString& Worksp
     Status(TEXT("Connecting to clice…"));
     return true;
 #else
-    Status(TEXT("The clice transport is currently supported on Win64."));
     return false;
 #endif
 }
 
 void FCliceClient::FImpl::Stop()
+{
+    Database.Reset();
+    bWaitingForDatabase = false;
+    bRestartServer = false;
+    StopServer();
+}
+
+void FCliceClient::FImpl::StopServer()
 {
     if (State == EState::Ready)
     {
@@ -588,7 +652,45 @@ void FCliceClient::FImpl::Stop()
 
 void FCliceClient::FImpl::Tick()
 {
+    TickServer();
     if (!IsRunning())
+    {
+        Database.Reset();
+        return;
+    }
+    if (Database)
+    {
+        if (TOptional<FCompilationDatabase::FResult> Result = Database->Tick())
+        {
+            if (!Result->Message.IsEmpty())
+            {
+                Status(Result->Message);
+            }
+            if (bWaitingForDatabase)
+            {
+                bWaitingForDatabase = false;
+                DatabaseGeneration = MoveTemp(Result->Generation);
+                StartServer();
+            }
+            else if (!Result->Generation.IsEmpty() && Result->Generation != DatabaseGeneration)
+            {
+                DatabaseGeneration = MoveTemp(Result->Generation);
+                UE_LOG(LogCppEditorClice, Display, TEXT("Reconnecting clice for compilation database %s"), *DatabaseGeneration);
+                bRestartServer = true;
+                StopServer();
+            }
+        }
+    }
+    if (bRestartServer && State == EState::Stopped)
+    {
+        bRestartServer = false;
+        StartServer();
+    }
+}
+
+void FCliceClient::FImpl::TickServer()
+{
+    if (State == EState::Stopped)
     {
         return;
     }
@@ -605,7 +707,7 @@ void FCliceClient::FImpl::Tick()
     }
     ConsumeMessages();
 
-    if (!IsRunning())
+    if (State == EState::Stopped)
     {
         return;
     }
@@ -677,7 +779,11 @@ void FCliceClient::FImpl::ReleaseProcess(bool bTerminate)
     ErrorBytes.Reset();
     LastServerLog.Reset();
     ExpectedBodyBytes = INDEX_NONE;
-    bAnnounced = false;
+    ActiveDocument.bAnnounced = false;
+    for (auto& Pair : RetainedDocuments)
+    {
+        Pair.Value.bAnnounced = false;
+    }
     RequestId = 0;
     CompletionId = 0;
     DiagnosticsId = 0;
@@ -736,7 +842,7 @@ void FCliceClient::FImpl::CancelDocumentRequests()
 void FCliceClient::FImpl::ScheduleAnalysis()
 {
     // Request the current snapshot after a pause in document changes.
-    AnalyzeAt = IsReady() && bAnnounced && (bPullDiagnostics || SemanticLegend.IsValid())
+    AnalyzeAt = IsReady() && ActiveDocument.bAnnounced && (bPullDiagnostics || SemanticLegend.IsValid())
         ? FPlatformTime::Seconds() + 0.25 : 0.0;
 }
 
@@ -755,7 +861,7 @@ void FCliceClient::FImpl::RequestAnalysis()
     }
     if (SemanticLegend.IsValid())
     {
-        SemanticTokensVersion = DocumentVersion;
+        SemanticTokensVersion = ActiveDocument.Version;
         SemanticTokensId = ++RequestId;
         if (!Request(TEXT("textDocument/semanticTokens/full"), SemanticTokensId, Params))
         {
@@ -764,77 +870,97 @@ void FCliceClient::FImpl::RequestAnalysis()
     }
 }
 
-void FCliceClient::FImpl::OpenDocument(const FString& AbsolutePath, const FString& Text)
+void FCliceClient::FImpl::OpenDocument(const FString& AbsolutePath, const FString& Text, bool bKeepPreviousOpen)
 {
     if (AbsolutePath.IsEmpty())
     {
         CloseDocument();
         return;
     }
-    FString Path = FPaths::ConvertRelativePathToFull(AbsolutePath);
-    FPaths::NormalizeFilename(Path);
-    if (Path.Equals(DocumentPath, ESearchCase::IgnoreCase))
+    FString Path = NormalizeDocumentPath(AbsolutePath);
+    if (Path.Equals(ActiveDocument.Path, ESearchCase::IgnoreCase))
     {
         ChangeDocument(Text);
         return;
     }
-    CloseDocument();
-    DocumentPath = MoveTemp(Path);
-    DocumentUri = ToFileUri(DocumentPath);
-    DocumentText = Text;
-    ++DocumentVersion;
-    AnnounceDocument();
+    CancelDocumentRequests();
+    AnalyzeAt = 0.0;
+    if (bKeepPreviousOpen && !ActiveDocument.Path.IsEmpty())
+    {
+        const FString PreviousPath = ActiveDocument.Path;
+        RetainedDocuments.Add(PreviousPath, MoveTemp(ActiveDocument));
+    }
+    else
+    {
+        NotifyDocumentClosed(ActiveDocument);
+    }
+    ActiveDocument = {};
+    ClearResults();
+
+    if (RetainedDocuments.RemoveAndCopyValue(Path, ActiveDocument))
+    {
+        ChangeDocument(Text);
+    }
+    else
+    {
+        ActiveDocument = {MoveTemp(Path), {}, Text, ++NextDocumentVersion};
+        ActiveDocument.Uri = ToFileUri(ActiveDocument.Path);
+    }
+    if (AnnounceDocument(ActiveDocument))
+    {
+        ScheduleAnalysis();
+    }
 }
 
-void FCliceClient::FImpl::AnnounceDocument()
+bool FCliceClient::FImpl::AnnounceDocument(FDocumentSnapshot& Snapshot)
 {
-    if (!IsReady() || DocumentUri.IsEmpty() || bAnnounced)
+    if (!IsReady() || Snapshot.Path.IsEmpty() || Snapshot.bAnnounced)
     {
-        return;
+        return IsReady();
     }
     if (bOpenClose)
     {
-        const TSharedRef<FJsonObject> TextDocument = Document();
+        const TSharedRef<FJsonObject> TextDocument = Snapshot.Identifier();
         TextDocument->SetStringField(TEXT("languageId"), TEXT("cpp"));
-        TextDocument->SetStringField(TEXT("text"), DocumentText);
-        TextDocument->SetNumberField(TEXT("version"), DocumentVersion);
+        TextDocument->SetStringField(TEXT("text"), Snapshot.Text);
+        TextDocument->SetNumberField(TEXT("version"), Snapshot.Version);
         const TSharedRef<FJsonObject> Params = MakeShared<FJsonObject>();
         Params->SetObjectField(TEXT("textDocument"), TextDocument);
         if (!Notify(TEXT("textDocument/didOpen"), Params))
         {
             Fail(TEXT("Could not send the open document to clice."));
-            return;
+            return false;
         }
     }
-    bAnnounced = true;
-    ScheduleAnalysis();
+    Snapshot.bAnnounced = true;
+    return true;
 }
 
 void FCliceClient::FImpl::ChangeDocument(const FString& Text)
 {
-    if (DocumentUri.IsEmpty() || DocumentText == Text)
+    if (ActiveDocument.Path.IsEmpty() || ActiveDocument.Text.Equals(Text, ESearchCase::CaseSensitive))
     {
         return;
     }
     CancelDocumentRequests();
-    ++DocumentVersion;
+    ActiveDocument.Version = ++NextDocumentVersion;
     TSharedPtr<FJsonObject> Params;
-    if (IsReady() && bAnnounced && SyncKind != 0)
+    if (IsReady() && ActiveDocument.bAnnounced && SyncKind != 0)
     {
         const TSharedRef<FJsonObject> Changed = MakeShared<FJsonObject>();
         if (SyncKind == 2)
         {
             // A single range replaces the previous snapshot under incremental synchronization.
-            Changed->SetObjectField(TEXT("range"), EntireTextRange(DocumentText));
+            Changed->SetObjectField(TEXT("range"), EntireTextRange(ActiveDocument.Text));
         }
         Changed->SetStringField(TEXT("text"), Text);
         const TSharedRef<FJsonObject> TextDocument = Document();
-        TextDocument->SetNumberField(TEXT("version"), DocumentVersion);
+        TextDocument->SetNumberField(TEXT("version"), ActiveDocument.Version);
         Params = MakeShared<FJsonObject>();
         Params->SetObjectField(TEXT("textDocument"), TextDocument);
         Params->SetArrayField(TEXT("contentChanges"), {MakeShared<FJsonValueObject>(Changed)});
     }
-    DocumentText = Text;
+    ActiveDocument.Text = Text;
     ClearResults();
     if (Params && !Notify(TEXT("textDocument/didChange"), Params))
     {
@@ -848,35 +974,62 @@ void FCliceClient::FImpl::CloseDocument()
 {
     CancelDocumentRequests();
     AnalyzeAt = 0.0;
-    bool bSendFailed = false;
-    if (IsReady() && bAnnounced && bOpenClose)
-    {
-        const TSharedRef<FJsonObject> Params = MakeShared<FJsonObject>();
-        Params->SetObjectField(TEXT("textDocument"), Document());
-        bSendFailed = !Notify(TEXT("textDocument/didClose"), Params);
-    }
-    bAnnounced = false;
-    DocumentPath.Reset();
-    DocumentUri.Reset();
-    DocumentText.Reset();
+    NotifyDocumentClosed(ActiveDocument);
+    ActiveDocument = {};
     ClearResults();
-    if (bSendFailed)
+}
+
+void FCliceClient::FImpl::CloseDocument(const FString& AbsolutePath)
+{
+    if (AbsolutePath.IsEmpty())
+    {
+        return;
+    }
+    const FString Path = NormalizeDocumentPath(AbsolutePath);
+    if (Path.Equals(ActiveDocument.Path, ESearchCase::IgnoreCase))
+    {
+        CloseDocument();
+        return;
+    }
+    FDocumentSnapshot Snapshot;
+    if (RetainedDocuments.RemoveAndCopyValue(Path, Snapshot))
+    {
+        NotifyDocumentClosed(Snapshot);
+    }
+}
+
+void FCliceClient::FImpl::NotifyDocumentClosed(const FDocumentSnapshot& Snapshot)
+{
+    if (!IsReady() || !Snapshot.bAnnounced || !bOpenClose)
+    {
+        return;
+    }
+    const TSharedRef<FJsonObject> Params = MakeShared<FJsonObject>();
+    Params->SetObjectField(TEXT("textDocument"), Snapshot.Identifier());
+    if (!Notify(TEXT("textDocument/didClose"), Params))
     {
         Fail(TEXT("Could not close the document in clice."));
     }
 }
 
-void FCliceClient::FImpl::DocumentSaved()
+void FCliceClient::FImpl::DocumentSaved(const FString& AbsolutePath)
 {
-    if (!IsReady() || !bAnnounced || !bSendSave)
+    if (!IsReady() || !bSendSave)
+    {
+        return;
+    }
+    const FString Path = AbsolutePath.IsEmpty() ? ActiveDocument.Path : NormalizeDocumentPath(AbsolutePath);
+    const FDocumentSnapshot* Snapshot = Path.Equals(ActiveDocument.Path, ESearchCase::IgnoreCase)
+        ? &ActiveDocument : RetainedDocuments.Find(Path);
+    if (!Snapshot || !Snapshot->bAnnounced)
     {
         return;
     }
     const TSharedRef<FJsonObject> Params = MakeShared<FJsonObject>();
-    Params->SetObjectField(TEXT("textDocument"), Document());
+    Params->SetObjectField(TEXT("textDocument"), Snapshot->Identifier());
     if (bSendSaveText)
     {
-        Params->SetStringField(TEXT("text"), DocumentText);
+        Params->SetStringField(TEXT("text"), Snapshot->Text);
     }
     if (!Notify(TEXT("textDocument/didSave"), Params))
     {
@@ -895,7 +1048,7 @@ bool FCliceClient::FImpl::IsCompletionTriggerCharacter(const FString& Character)
 bool FCliceClient::FImpl::RequestCompletion(int32 Line, int32 Character,
     ECliceCompletionTrigger Trigger, const FString& TriggerCharacter)
 {
-    if (!IsReady() || !bAnnounced || Line < 0 || Character < 0
+    if (!IsReady() || !ActiveDocument.bAnnounced || Line < 0 || Character < 0
         || (Trigger == ECliceCompletionTrigger::TriggerCharacter && !IsCompletionTriggerCharacter(TriggerCharacter)))
     {
         return false;
@@ -922,7 +1075,7 @@ bool FCliceClient::FImpl::RequestCompletion(int32 Line, int32 Character,
 
 bool FCliceClient::FImpl::RequestDefinition(int32 Line, int32 Character)
 {
-    if (!IsReady() || !bAnnounced || !bSupportsDefinition || Line < 0 || Character < 0)
+    if (!IsReady() || !ActiveDocument.bAnnounced || !bSupportsDefinition || Line < 0 || Character < 0)
     {
         return false;
     }
@@ -930,7 +1083,7 @@ bool FCliceClient::FImpl::RequestDefinition(int32 Line, int32 Character)
     const TSharedRef<FJsonObject> Params = MakeShared<FJsonObject>();
     Params->SetObjectField(TEXT("textDocument"), Document());
     Params->SetObjectField(TEXT("position"), Position(Line, Character));
-    DefinitionVersion = DocumentVersion;
+    DefinitionVersion = ActiveDocument.Version;
     DefinitionId = ++RequestId;
     if (!Request(TEXT("textDocument/definition"), DefinitionId, Params))
     {
@@ -942,14 +1095,14 @@ bool FCliceClient::FImpl::RequestDefinition(int32 Line, int32 Character)
 
 bool FCliceClient::FImpl::RequestDocumentLinks()
 {
-    if (!SupportsDocumentLinks() || !bAnnounced)
+    if (!SupportsDocumentLinks() || !ActiveDocument.bAnnounced)
     {
         return false;
     }
     CancelRequest(DocumentLinksId);
     const TSharedRef<FJsonObject> Params = MakeShared<FJsonObject>();
     Params->SetObjectField(TEXT("textDocument"), Document());
-    DocumentLinksVersion = DocumentVersion;
+    DocumentLinksVersion = ActiveDocument.Version;
     DocumentLinksId = ++RequestId;
     if (!Request(TEXT("textDocument/documentLink"), DocumentLinksId, Params))
     {
@@ -957,13 +1110,6 @@ bool FCliceClient::FImpl::RequestDocumentLinks()
         return false;
     }
     return true;
-}
-
-TSharedRef<FJsonObject> FCliceClient::FImpl::Document() const
-{
-    const TSharedRef<FJsonObject> TextDocument = MakeShared<FJsonObject>();
-    TextDocument->SetStringField(TEXT("uri"), DocumentUri);
-    return TextDocument;
 }
 
 TArray<TSharedPtr<FJsonValue>> FCliceClient::FImpl::Folders() const
@@ -1258,9 +1404,18 @@ void FCliceClient::FImpl::Initialized(const FJsonObject& Response)
         return;
     }
     State = EState::Ready;
-    AnnounceDocument();
-    if (IsReady())
+    for (auto& Pair : RetainedDocuments)
     {
+        if (!AnnounceDocument(Pair.Value))
+        {
+            return;
+        }
+    }
+    if (AnnounceDocument(ActiveDocument))
+    {
+        ScheduleAnalysis();
+        UE_LOG(LogCppEditorClice, Verbose, TEXT("clice initialized with %d retained documents and %d active document"),
+            RetainedDocuments.Num(), ActiveDocument.Path.IsEmpty() ? 0 : 1);
         Status(TEXT("clice connected."));
     }
 }
@@ -1269,9 +1424,9 @@ void FCliceClient::FImpl::PushDiagnostics(const FJsonObject& Params)
 {
     FString Uri;
     int32 Version = 0;
-    if (bAnnounced && Params.TryGetStringField(TEXT("uri"), Uri)
-        && FromFileUri(Uri).Equals(DocumentPath, ESearchCase::IgnoreCase)
-        && (!Params.TryGetNumberField(TEXT("version"), Version) || Version == DocumentVersion))
+    if (ActiveDocument.bAnnounced && Params.TryGetStringField(TEXT("uri"), Uri)
+        && FromFileUri(Uri).Equals(ActiveDocument.Path, ESearchCase::IgnoreCase)
+        && (!Params.TryGetNumberField(TEXT("version"), Version) || Version == ActiveDocument.Version))
     {
         DeliverDiagnostics(Params, TEXT("diagnostics"));
     }
@@ -1346,7 +1501,7 @@ void FCliceClient::FImpl::Completions(const FJsonObject& Response)
 
 void FCliceClient::FImpl::Definitions(const FJsonObject& Response)
 {
-    if (!bAnnounced || DefinitionVersion != DocumentVersion)
+    if (!ActiveDocument.bAnnounced || DefinitionVersion != ActiveDocument.Version)
     {
         return;
     }
@@ -1385,7 +1540,7 @@ void FCliceClient::FImpl::Definitions(const FJsonObject& Response)
 
 void FCliceClient::FImpl::DocumentLinks(const FJsonObject& Response)
 {
-    if (!bAnnounced || DocumentLinksVersion != DocumentVersion)
+    if (!ActiveDocument.bAnnounced || DocumentLinksVersion != ActiveDocument.Version)
     {
         return;
     }
@@ -1419,7 +1574,7 @@ void FCliceClient::FImpl::DocumentLinks(const FJsonObject& Response)
 
 void FCliceClient::FImpl::SemanticTokens(const FJsonObject& Response)
 {
-    if (!bAnnounced || SemanticTokensVersion != DocumentVersion)
+    if (!ActiveDocument.bAnnounced || SemanticTokensVersion != ActiveDocument.Version)
     {
         return;
     }
@@ -1427,13 +1582,13 @@ void FCliceClient::FImpl::SemanticTokens(const FJsonObject& Response)
     if (const TSharedPtr<FJsonObject> Result = ObjectField(Response, TEXT("result")))
     {
         TArray<FCliceSemanticToken> Tokens;
-        if (SemanticLegend.Decode(*Result, DocumentText, Tokens))
+        if (SemanticLegend.Decode(*Result, ActiveDocument.Text, Tokens))
         {
             Owner.OnSemanticTokens.ExecuteIfBound(Tokens);
         }
         else
         {
-            UE_LOG(LogCppEditorClice, Verbose, TEXT("Ignored malformed semantic tokens for %s"), *DocumentPath);
+            UE_LOG(LogCppEditorClice, Verbose, TEXT("Ignored malformed semantic tokens for %s"), *ActiveDocument.Path);
         }
     }
 }
@@ -1472,10 +1627,15 @@ void FCliceClient::Stop() { Impl->Stop(); }
 void FCliceClient::Tick() { Impl->Tick(); }
 bool FCliceClient::IsRunning() const { return Impl->IsRunning(); }
 bool FCliceClient::IsReady() const { return Impl->IsReady(); }
-void FCliceClient::OpenDocument(const FString& AbsolutePath, const FString& Text) { Impl->OpenDocument(AbsolutePath, Text); }
+void FCliceClient::OpenDocument(const FString& AbsolutePath, const FString& Text, bool bKeepPreviousOpen)
+{
+    Impl->OpenDocument(AbsolutePath, Text, bKeepPreviousOpen);
+}
 void FCliceClient::ChangeDocument(const FString& Text) { Impl->ChangeDocument(Text); }
 void FCliceClient::CloseDocument() { Impl->CloseDocument(); }
-void FCliceClient::DocumentSaved() { Impl->DocumentSaved(); }
+void FCliceClient::CloseDocument(const FString& AbsolutePath) { Impl->CloseDocument(AbsolutePath); }
+void FCliceClient::DocumentSaved() { Impl->DocumentSaved({}); }
+void FCliceClient::DocumentSaved(const FString& AbsolutePath) { Impl->DocumentSaved(AbsolutePath); }
 bool FCliceClient::IsCompletionTriggerCharacter(const FString& Character) const
 {
     return Impl->IsCompletionTriggerCharacter(Character);

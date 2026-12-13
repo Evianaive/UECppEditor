@@ -13,7 +13,7 @@ public:
 	void SetText(const FString& NewText);
 	const FString& GetText() const { return Text; }
 	const FString& GetPath() const { return Path; }
-	bool IsDirty() const { return Text != SavedText; }
+	bool IsDirty() const { return !Text.Equals(SavedText, ESearchCase::CaseSensitive); }
 
 private:
 	FString Path;

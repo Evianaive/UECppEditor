@@ -40,6 +40,9 @@ public:
     FReply OnPreviewKeyDown(const FGeometry& Geometry, const FKeyEvent& Event) override;
 
 private:
+#if WITH_DEV_AUTOMATION_TESTS && PLATFORM_WINDOWS
+    friend class FCppEditorDraftRefreshScenario;
+#endif
     struct FState;
     TUniquePtr<FState> State;
 
@@ -57,7 +60,7 @@ private:
     TSharedRef<SWidget> BuildDiagnostics();
     TSharedRef<SWidget> BuildCompletions();
     FString GetWorkspacePath() const;
-    void ShowDocument();
+    void ShowDocument(bool bKeepPreviousOpen = false);
     bool NavigateTo(const FString& Path, int32 Line, int32 Column, bool bRecordHistory = true);
     void NavigateHistory(bool bForward);
     void FocusCode();

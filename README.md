@@ -96,6 +96,26 @@ if ($LASTEXITCODE -eq 0) {
 
 ## Windows 编译数据库
 
+连接 clice 时，两个宿主都会检查工作区根目录的编译数据库。对 UE 工程，插件在后台调用 UBT 的 `GenerateClangDatabase` 导出数据库，并每 60 秒检查工程构建规则、插件描述、配置、C/C++ 文件增删和响应文件。普通源码内容编辑由 clice 处理。成功发布新数据库后，插件重连 clice 并重发当前文件和所有未保存草稿。
+
+比如，给模块的 `.Build.cs` 增加一个宏，再切换到另一份未保存的 C++ 文件。UBT 导出后，clice 可以用新宏分析刚才的草稿。草稿仍需用户保存才会写入磁盘。一个未保存头文件能否影响其他翻译单元，由 clice 的编译输入决定。
+
+工作区有多个项目或多个 Editor target 时，可在根目录用 `.uecppeditor.json` 指定构建上下文。以下配置只需填写要覆盖的字段。
+
+```json
+{
+  "mode": "auto",
+  "project": "MyProject.uproject",
+  "engineRoot": "D:/UE_5.9",
+  "target": "MyProjectEditor",
+  "platform": "Win64",
+  "configuration": "Development",
+  "compiler": "VisualStudio2022"
+}
+```
+
+通过 `{"mode":"manual"}` 或启动参数 `-CppEditorManualDatabase` 使用手动模式。已有手动数据库受到保护。自动生成的数据库通过 `compile_commands.json.uecppeditor` 记录归属，生成时将复用的响应文件按内容保存在 `Intermediate/UECppEditor/Responses`。UBT 日志位于 `Saved/Logs/UECppEditorDatabase.log`。
+
 `compile_commands.json` 是跨平台的 JSON 格式，Windows 可以用 MSVC 的 `cl.exe` 和 `@file.rsp`。UE 5.9 的 UBT 有 `GenerateClangDatabase` 模式。可按每个工程、Editor target 和配置独立导出。该模式关闭目标 C++ 的 Unity/PCH，保留项目定义、包含目录和 UHT 生成头路径。实现位于引擎的 `Engine/Source/Programs/UnrealBuildTool/Modes/GenerateClangDatabase.cs`。 [Clang JSON 格式](https://clang.llvm.org/docs/JSONCompilationDatabase.html)
 
 构建环境就绪时可用下列命令导出。将项目路径和 Editor target 换成要编辑的工程。
@@ -150,4 +170,5 @@ SNew(SCppEditor)
 ## 当前验证
 
 - Win64 clice `1.0.0+g92d26ad` 用实际 UE 5.9 Actor 翻译单元验证了 LSP 握手、UTF-16 增量同步、未保存诊断和 `FString::Len()` 的补全文本编辑。输入复用了 UBT 响应文件和 UHT 头，分析夹具去掉了继承的 UnrealEd SharedPCH 强制包含。clice 生成了自己的分析 PCH，磁盘源文件内容保持一致。
-- 打包脚本已通过模拟 target receipt 检查。插件和 Program 完成源码及引擎接口核对，实际二进制构建、启动与打包未验证。
+- 在 UE 5.9 Win64（CL 60738873）上构建了 Editor 插件和独立 Program。两者在无界面回归中都通过了 UBT 数据库生成、生成失败保留旧数据库，以及更新后重连真实 clice 和恢复三份未保存草稿。
+- 打包脚本已通过模拟 target receipt 检查。

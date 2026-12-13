@@ -2,6 +2,11 @@
 
 #include "Brushes/SlateColorBrush.h"
 #include "CliceClient.h"
+#if WITH_DEV_AUTOMATION_TESTS && PLATFORM_WINDOWS
+#include "HAL/PlatformMisc.h"
+#include "Misc/AutomationTest.h"
+#include "Misc/FileHelper.h"
+#endif
 #include "CppEditorDocument.h"
 #include "CppSyntaxMarshaller.h"
 #include "SCppEditorFilePicker.h"
@@ -732,6 +737,7 @@ bool SCppEditor::NavigateTo(const FString& Path, int32 Line, int32 Column, bool 
 
     FString AbsolutePath = FPaths::ConvertRelativePathToFull(GetWorkspacePath(), CleanPath);
     FPaths::NormalizeFilename(AbsolutePath);
+    FPaths::CollapseRelativeDirectories(AbsolutePath);
     const FNavigationPoint Previous{ State->Document.GetPath(), CodeText->GetCursorLocation() };
     const bool bDifferentFile = !FPaths::IsSamePath(Previous.Path, AbsolutePath);
     if (bDifferentFile)
@@ -747,7 +753,10 @@ bool SCppEditor::NavigateTo(const FString& Path, int32 Line, int32 Column, bool 
                 return false;
             }
         }
-        if (IsCurrentDocumentDirty())
+        // Only flush after the destination has loaded. A failed jump leaves the current edit pending.
+        FlushChanges();
+        const bool bKeepPreviousOpen = IsCurrentDocumentDirty();
+        if (bKeepPreviousOpen)
         {
             State->RetainedDocuments.Add(DocumentKey(Previous.Path),
                 FRetainedDocument{ MoveTemp(State->Document), Previous.Location });
@@ -758,7 +767,7 @@ bool SCppEditor::NavigateTo(const FString& Path, int32 Line, int32 Column, bool 
             Line = Next.Location.GetLineIndex();
             Column = Next.Location.GetOffset();
         }
-        ShowDocument();
+        ShowDocument(bKeepPreviousOpen);
     }
 
     FStringView LineText;
@@ -870,6 +879,8 @@ bool SCppEditor::ConfirmClose()
             State->DocumentMessage = FText::AsCultureInvariant(Error);
             return false;
         }
+        State->Client.DocumentSaved(It.Value().Document.GetPath());
+        State->Client.CloseDocument(It.Value().Document.GetPath());
         It.RemoveCurrent();
     }
     return true;
@@ -886,7 +897,7 @@ FString SCppEditor::GetWorkspacePath() const
     return FPaths::ConvertRelativePathToFull(Workspace.IsEmpty() ? FPaths::ProjectDir() : Workspace);
 }
 
-void SCppEditor::ShowDocument()
+void SCppEditor::ShowDocument(bool bKeepPreviousOpen)
 {
     ClearCompletions();
     ClearDiagnostics();
@@ -906,7 +917,7 @@ void SCppEditor::ShowDocument()
             FocusCode();
         }
     }
-    State->Client.OpenDocument(State->Document.GetPath(), State->Document.GetText());
+    State->Client.OpenDocument(State->Document.GetPath(), State->Document.GetText(), bKeepPreviousOpen);
 }
 
 void SCppEditor::OnCodeChanged(const FText& Text)
@@ -951,7 +962,7 @@ void SCppEditor::FlushChanges()
 EActiveTimerReturnType SCppEditor::TickLanguageServer(double, float)
 {
     const double Now = FPlatformTime::Seconds();
-    if (State->PendingChangeTime.IsSet() && Now >= State->PendingChangeTime.GetValue())
+    if (State->PendingChangeTime.IsSet() && (!State->Client.IsReady() || Now >= State->PendingChangeTime.GetValue()))
     {
         FlushChanges();
     }
@@ -1578,3 +1589,7 @@ TSharedRef<ITableRow> SCppEditor::GenerateCompletionRow(TSharedPtr<FCliceComplet
 }
 
 #undef LOCTEXT_NAMESPACE
+
+#if WITH_DEV_AUTOMATION_TESTS && PLATFORM_WINDOWS
+#include "Tests/SCppEditorDraftRefreshTest.inl"
+#endif

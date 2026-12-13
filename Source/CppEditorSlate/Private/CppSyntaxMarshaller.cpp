@@ -983,7 +983,7 @@ void FCppSyntaxMarshaller::SetText(const FString& SourceString, FTextLayout& Tar
             AddToken(Macros, Begin, End, ESyntax::Macro);
             // clice marks tokens dropped by macro expansion as inactive too. Only a confirmed
             // active macro name lets its arguments keep their source-level styling.
-            if (Invocation.End > Invocation.Name.EndIndex && Overlay.ContainsByPredicate([Begin, End](const FToken& Token)
+            if (Invocation.End > Invocation.Name.EndIndex && Overlay.ContainsByPredicate([Begin, End](const CppSyntax::FToken& Token)
             {
                 return Token.Syntax == ESyntax::Macro && Token.Begin <= Begin && Token.End >= End;
             }))
@@ -1006,7 +1006,7 @@ void FCppSyntaxMarshaller::SetText(const FString& SourceString, FTextLayout& Tar
         else
         {
             Runs.Reserve(Tokens.Num());
-            for (const FToken& Token : Tokens)
+            for (const CppSyntax::FToken& Token : Tokens)
             {
                 const int32 StyleIndex = static_cast<int32>(Token.Syntax);
                 const FTextRange Range(Token.Begin, Token.End);
@@ -1058,12 +1058,12 @@ bool FCppIncrementalLexingTest::RunTest(const FString& Parameters)
             const FTextRange& Range = Ranges[Index];
             Scratch.Reset();
             ColdLexer.ReadLine(Text.Mid(Range.BeginIndex, Range.Len()), Scratch);
-            const TArray<FToken>& Cached = Cache.GetTokens(Index);
+            const TArray<CppSyntax::FToken>& Cached = Cache.GetTokens(Index);
             bool bEqual = Cached.Num() == Scratch.Num();
             for (int32 TokenIndex = 0; bEqual && TokenIndex < Cached.Num(); ++TokenIndex)
             {
-                const FToken& Left = Cached[TokenIndex];
-                const FToken& Right = Scratch[TokenIndex];
+                const CppSyntax::FToken& Left = Cached[TokenIndex];
+                const CppSyntax::FToken& Right = Scratch[TokenIndex];
                 bEqual = Left.Begin == Right.Begin && Left.End == Right.End && Left.Syntax == Right.Syntax;
             }
             if (!bEqual)

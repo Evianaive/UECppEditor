@@ -5,6 +5,9 @@
 #include "HAL/PlatformProcess.h"
 #include "Misc/Parse.h"
 #include "Misc/Paths.h"
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Misc/AutomationTest.h"
+#endif
 #include "Modules/ModuleManager.h"
 #include "SCppEditor.h"
 #include "StandaloneRenderer.h"
@@ -13,7 +16,8 @@
 
 #include "RequiredProgramMainCPPInclude.h"
 
-IMPLEMENT_APPLICATION(UECppEditorApp, "UECppEditorApp");
+// The standalone host's project descriptor is UECppEditorProgram.uproject.
+IMPLEMENT_APPLICATION(UECppEditorApp, "UECppEditorProgram");
 
 #define LOCTEXT_NAMESPACE "UECppEditorApp"
 
@@ -40,10 +44,45 @@ FString MakeEngineCommandLine(const TCHAR* CommandLine, const FString& LaunchDir
     return FString::Printf(TEXT("-Project=\"%s\" %s"), *ProjectFile, CommandLine);
 }
 
-void RunEditorWindow(const FString& WorkspaceRoot, const FString& CliceExecutable, const FString& InitialFile)
+#if WITH_DEV_AUTOMATION_TESTS
+int32 RunDraftRefreshTest()
+{
+    FAutomationTestFramework& Automation = FAutomationTestFramework::Get();
+    Automation.SetRequestedTestFilter(EAutomationTestFlags::ProductFilter);
+    Automation.StartTestByName(TEXT("FCppEditorDraftRefreshTest"), 0, TEXT("UECppEditor.Slate.DraftRefresh"));
+    if (!GIsAutomationTesting)
+    {
+        return 1;
+    }
+    while (!Automation.ExecuteLatentCommands())
+    {
+        FPlatformProcess::SleepNoStats(0.01f);
+    }
+    FAutomationTestExecutionInfo Result;
+    const bool bPassed = Automation.StopTest(Result);
+    for (const FAutomationExecutionEntry& Entry : Result.GetEntries())
+    {
+        UE_LOG(LogTemp, Display, TEXT("%s"), *Entry.ToString());
+    }
+    UE_LOG(LogTemp, Display, TEXT("UECppEditor.Slate.DraftRefresh %s"), bPassed ? TEXT("PASSED") : TEXT("FAILED"));
+    return bPassed ? 0 : 1;
+}
+#endif
+
+int32 RunEditorWindow(const FString& WorkspaceRoot, const FString& CliceExecutable, const FString& InitialFile)
 {
     FSlateApplication::InitHighDPI(true);
     FSlateApplication::InitializeAsStandaloneApplication(GetStandardStandaloneRenderer());
+
+#if WITH_DEV_AUTOMATION_TESTS
+    if (FParse::Param(FCommandLine::Get(), TEXT("CppEditorDraftTest")))
+    {
+        const int32 Result = RunDraftRefreshTest();
+        RequestEngineExit(TEXT("C++ Editor draft refresh test completed"));
+        FSlateApplication::Shutdown();
+        return Result;
+    }
+#endif
 
     {
         TSharedRef<SCppEditor> Editor = SNew(SCppEditor)
@@ -96,6 +135,7 @@ void RunEditorWindow(const FString& WorkspaceRoot, const FString& CliceExecutabl
     }
 
     FSlateApplication::Shutdown();
+    return 0;
 }
 }
 
@@ -113,10 +153,10 @@ int32 WINAPI wWinMain(HINSTANCE Instance, HINSTANCE, PWSTR CommandLine, int32)
     WorkspaceRoot = WorkspaceRoot.IsEmpty() ? LaunchDirectory : FPaths::ConvertRelativePathToFull(LaunchDirectory, WorkspaceRoot);
 
     const FString EngineCommandLine = MakeEngineCommandLine(CommandLine, LaunchDirectory);
-    const int32 ExitCode = GEngineLoop.PreInit(*EngineCommandLine);
+    int32 ExitCode = GEngineLoop.PreInit(*EngineCommandLine);
     if (ExitCode == 0)
     {
-        RunEditorWindow(WorkspaceRoot, CliceExecutable, InitialFile);
+        ExitCode = RunEditorWindow(WorkspaceRoot, CliceExecutable, InitialFile);
         FEngineLoop::AppPreExit();
         FModuleManager::Get().UnloadModulesAtShutdown();
     }

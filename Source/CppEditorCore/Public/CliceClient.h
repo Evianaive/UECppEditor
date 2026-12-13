@@ -89,10 +89,13 @@ public:
     bool IsRunning() const;
     bool IsReady() const;
 
-    void OpenDocument(const FString& AbsolutePath, const FString& Text);
+    // Keep a dirty file synchronized when the view switches to another file.
+    void OpenDocument(const FString& AbsolutePath, const FString& Text, bool bKeepPreviousOpen = false);
     void ChangeDocument(const FString& Text);
     void CloseDocument();
+    void CloseDocument(const FString& AbsolutePath);
     void DocumentSaved();
+    void DocumentSaved(const FString& AbsolutePath);
     bool IsCompletionTriggerCharacter(const FString& Character) const;
     bool RequestCompletion(int32 Line, int32 Utf16Character,
         ECliceCompletionTrigger Trigger = ECliceCompletionTrigger::Invoked, const FString& TriggerCharacter = {});
