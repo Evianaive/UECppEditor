@@ -1,6 +1,6 @@
 # UECppEditor
 
-A Cpp Editor in Unreal Engine Based on Clice and LLVM
+[下载 Win64 源码包](https://github.com/Evianaive/UECppEditor/releases/latest) · [Apache-2.0](LICENSE) · [安装到 UECling](#安装到-uecling)
 
 UE 5.9 的独立 Win64 C++ 编辑器插件。UE Editor 标签页和独立 Slate Program 使用同一个 `SCppEditor`。插件可编辑 UTF-8 源文件，提供行号、One Dark 高亮和工作区文件跳转。切换文件时会保留未保存的缓冲区。接入 clice 后提供语义高亮、定义和头文件跳转、自动补全，以及未保存内容的行内诊断。
 
@@ -12,6 +12,30 @@ UE 5.9 的独立 Win64 C++ 编辑器插件。UE Editor 标签页和独立 Slate 
 | `UECppEditorApp` | Win64 `TargetType.Program`，使用同一个 Slate 控件和 StandaloneRenderer。 |
 
 编辑器模块独立于 UE 的 `CodeEditor` 插件。clice 使用自己的工作进程及 Clang 分析缓存，UBT 仍负责解释 `.Build.cs` 和 `.Target.cs`、生成项目构建上下文。两个宿主都可以在 UI 中输入 workspace 和 `clice.exe` 路径。clice 使用所选工程的编译数据库，并将打开文件的未保存文本放在 LSP 文档会话中。 [clice 启动方式](https://docs.clice.io/clice/cli/overview) · [LSP 规范](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/)
+
+## 安装到 UECling
+
+下载 [UECppEditor 的最新发布包](https://github.com/Evianaive/UECppEditor/releases/latest)，选择 `UECppEditor-UE5.9-Win64-Source.zip`。解压到 C++ 工程的 `Plugins`，确认出现 `Plugins/UECppEditor/UECppEditor.uplugin`。源码包需要在本机对当前引擎构建一次。更新前请退出 Editor，保留自己的修改，避免混放新旧版本。
+
+从工程根目录用 PowerShell 运行。把示例引擎路径改为本机 UE 5.9 所在的目录。
+
+```powershell
+& .\Plugins\UECppEditor\Install-UECppEditor.ps1 -EngineRoot 'D:\Path\To\UE_5.9' -WithClice
+```
+
+脚本为当前工程构建 Win64 Development Editor，最多并行四项。若目标名不是工程名加 `Editor`，请补充 `-EditorTarget 实际名称`。脚本不改 `.uproject`。安装在工程目录的插件由 UE 默认启用，已在项目中明确禁用时请先在插件管理器中启用。
+
+- 不带 `-WithClice` 可以只构建编辑器，仍有行号、语法高亮和多文件草稿。需要时可再运行 `-CliceOnly`。
+- `-WithClice` 从 [clice 官方 v1.0.0](https://github.com/clice-io/clice/releases/tag/v1.0.0) 下载安装已验证的 x86_64 Windows 包，校验 SHA-256，保留完整的资源头和许可证。已有安装会保留。离线安装可用 `-CliceZip 'D:\Path\To\clice-1.0.0.x86_64-w64-mingw32.zip'`。
+- 语言服务优先使用启动参数 `-Clice=绝对路径`，其次是环境变量 `UECPPEDITOR_CLICE`，最后在 `Plugins/UECppEditor/Binaries/ThirdParty/clice/bin/clice.exe` 查找。只使用可信工程、插件和语言服务。
+- 重启 UE，再打开新版 [UECling](https://github.com/Evianaive/UECling/tree/integration/uecling-editor-ue59) 脚本资产。宿主会自动发现 `UECppEditor.Hosted.v1`，无需为切换编辑器而重编 UECling。旧版 UECling 需要先升级到支持运行时发现的版本。禁用或移除本插件时仍可使用 UECling 内置编辑器。
+- UECling 为脚本生成编译数据库。完成首次成功构建后，试试 `F12` 跳转到定义、`Alt+←/→` 返回或前进、`Ctrl+Space` 补全。脚本的 include 折叠只改变显示，传给 clice 的始终是完整文件。
+
+如果单独使用 **Window → C++ Editor**，请按下面的独立标签页教程配置工作区和编译数据库。
+
+## 许可
+
+UECppEditor 的原创源码、文档与脚本采用 [Apache License 2.0](LICENSE)。[NOTICE](NOTICE) 和 [第三方说明](THIRD_PARTY.md) 列出了许可范围。clice 通过独立进程提供语言服务，公开安装包不含 clice、Unreal Engine 或 UECling 的二进制文件。
 
 ## 代码架构
 
@@ -51,7 +75,7 @@ classDiagram
 ## 在 UE Editor 中使用
 
 1. 准备一个 UE 5.9 Win64 C++ 工程和对应的 Visual Studio 2022 C++ 工具链。将本仓库放到工程的 `Plugins/UECppEditor`，使 `UECppEditor.uplugin` 位于该目录的根部。
-2. 在工程的 `.uproject` 的 `Plugins` 数组内加入 `{ "Name": "UECppEditor", "Enabled": true }`。将下方变量改为自己的路径和 Editor target 名称，再构建并打开工程。
+2. 如需显式启用，可在 `.uproject` 的 `Plugins` 数组内加入 `{ "Name": "UECppEditor", "Enabled": true }`。将下方变量改为自己的路径和 Editor target 名称，再构建并打开工程。
 3. 从 **Window → C++ Editor** 打开标签页。在 **Source file path** 输入现有的 UTF-8 `.cpp` 或 `.h` 路径，点击 **Open**。相对路径从 **Workspace directory** 解析。用 **Save** 或 `Ctrl+S` 保存，用 **Reload** 从磁盘重新读取。
 
 ```powershell
@@ -169,14 +193,18 @@ SNew(SCppEditor)
 
 ### 在多文件资产中嵌入
 
-宿主已有标签、保存、关闭和冲突处理时，传入 `CppEditorHost.h` 的 `TSharedPtr<FCppEditorHost>`，使用 `.Host(Callbacks)`。示例见 UECling 的 `FClingTypedScriptEditor::CreateCodeView`。
+宿主已有标签、保存、关闭和冲突处理时，传入 `CppEditorHost.h` 的 `TSharedPtr<FCppEditorHost>`，使用 `.Host(Callbacks)`。需要让插件成为可选依赖时，可以像 UECling 的 `FClingTypedScriptEditor::CreateCodeView` 那样通过 `IModularFeatures` 查找 `IHostedCppEditorProvider`，并调用 `CreateEditor(...)`。接口变更须同步调整功能版本和两端头文件。
 
 1. 用弱引用委托绑定 `OnTextChanged`、`HasUnsavedChanges`、`OnSave`、`OnNavigate` 和 `OnKeyDown`。宿主决定哪些文件可以编辑，以及一次保存如何处理多个草稿。
 2. 切换标签时调用 `ShowHostBuffer(绝对路径, 当前文本, 上次保存文本)`。新文件可以先用空的已保存文本。切换后重新取得 `GetTextWidget()`，避免把上一文件的撤销记录用于新文件。
 3. 保存成功后对每个已写入的文件调用 `NotifyHostSaved(绝对路径)`。宿主丢弃或移除文件时用 `ForgetHostBuffer` 关闭语言服务中保留的副本。宿主管理的文档不会从控件中直接写盘。
 4. `OnNavigate` 收到绝对路径和从 0 开始的行、列。宿主切换到对应草稿并定位后返回 true。配置 clice 后可用 F12 跳转，Alt+左、Alt+右在历史位置间移动。未配置 clice 仍可编辑和保存。
 
+5. 宿主通过 `HiddenPrefix` 返回折叠的文件前缀，并实现 `ExpandIncludes`。`OnTextChanged` 传回可见正文，宿主负责拼回前缀。跨文件定位、诊断、语义标记和额外文本编辑都采用原文件的行号。
+
 ## 当前验证
+
+- UE 5.9 Win64 CL 61469031 上，未装、随后加装以及显式禁用插件三种启动都使用同一份 UECling 编辑器 DLL。实测 UMG 头的自动插入和折叠、完整写盘、脚本字段的跨文件定义跳转、前进后退及反射错误定位。
 
 - Win64 clice `1.0.0+g92d26ad` 用实际 UE 5.9 Actor 翻译单元验证了 LSP 握手、UTF-16 增量同步、未保存诊断和 `FString::Len()` 的补全文本编辑。输入复用了 UBT 响应文件和 UHT 头，分析夹具去掉了继承的 UnrealEd SharedPCH 强制包含。clice 生成了自己的分析 PCH，磁盘源文件内容保持一致。
 - 在 UE 5.9 Win64（CL 60738873）上构建了 Editor 插件和独立 Program。两者在无界面回归中都通过了 UBT 数据库生成、生成失败保留旧数据库，以及更新后重连真实 clice 和恢复三份未保存草稿。

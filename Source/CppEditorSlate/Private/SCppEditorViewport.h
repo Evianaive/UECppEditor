@@ -31,6 +31,7 @@ public:
     SLATE_END_ARGS()
 
     void Construct(const FArguments& InArgs);
+    void SetFirstLine(int32 Offset) { FirstLine = Offset; }
     void SetDiagnostics(const TArray<FCliceDiagnostic>& NewDiagnostics);
     TSharedPtr<IToolTip> GetToolTip() override;
 
@@ -49,6 +50,7 @@ private:
 
     TSharedPtr<FCppEditorViewportLayout> LayoutCapture;
     TSharedPtr<SMultiLineEditableText> CodeText;
+    int32 FirstLine = 0;
     TArray<FCliceDiagnostic> Diagnostics;
     mutable TArray<FDiagnosticHitArea> HitAreas;
     TSharedPtr<IToolTip> DiagnosticToolTip;

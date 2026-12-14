@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "CppEditorHost.h"
 #include "Types/SlateEnums.h"
 #include "Widgets/SCompoundWidget.h"
 
@@ -10,7 +11,6 @@ class SEditableTextBox;
 class SMultiLineEditableText;
 class STableViewBase;
 struct FCliceCompletion;
-struct FCppEditorHost;
 struct FCliceDiagnostic;
 struct FCliceDocumentLink;
 struct FCliceLocation;
@@ -20,7 +20,7 @@ struct FTextLocation;
 template <typename ItemType> class SListView;
 
 /** A single-document C++ editor view for an Editor tab or a standalone Slate application. */
-class CPPEDITORSLATE_API SCppEditor : public SCompoundWidget
+class CPPEDITORSLATE_API SCppEditor : public SCompoundWidget, public IHostedCppEditor
 {
 public:
     SLATE_BEGIN_ARGS(SCppEditor) {}
@@ -36,23 +36,26 @@ public:
     void Construct(const FArguments& InArgs);
 
     bool OpenFile(const FString& Path);
-    bool SaveDocument();
-    bool HasUnsavedChanges() const;
+    TSharedRef<SWidget> GetWidget() override { return AsShared(); }
+    bool SaveDocument() override;
+    bool HasUnsavedChanges() const override;
     bool ConfirmClose();
     /** The host switches tabs and supplies the exact in-memory version, including new files. */
-    void ShowHostBuffer(const FString& AbsolutePath, const FString& Draft, const FString& Saved);
-    void NotifyHostSaved(const FString& AbsolutePath);
+    void ShowHostBuffer(const FString& AbsolutePath, const FString& Draft, const FString& Saved) override;
+    void NotifyHostSaved(const FString& AbsolutePath) override;
     /** Drop a discarded draft from both the active and retained language-server documents. */
-    void ForgetHostBuffer(const FString& AbsolutePath);
-    TSharedPtr<SMultiLineEditableText> GetTextWidget() const { return CodeText; }
-    bool IsLanguageServerReady() const;
-    FText GetServerStatus() const;
+    void ForgetHostBuffer(const FString& AbsolutePath) override;
+    TSharedPtr<SMultiLineEditableText> GetTextWidget() const override { return CodeText; }
+    bool IsLanguageServerReady() const override;
+    FText GetServerStatus() const override;
+    void TickLanguageServerForAutomation() override
+    {
 #if WITH_DEV_AUTOMATION_TESTS
-    // Unattended hosts do not paint the tab or drive Slate's active timers.
-    void TickLanguageServerForAutomation() { TickLanguageServer(0.0, 0.0f); }
+        TickLanguageServer(0.0, 0.0f);
 #endif
+    }
     /** Same action as F12 for a host toolbar or command. Uses the current draft. */
-    void GoToDefinition();
+    void GoToDefinition() override;
     FReply OnPreviewKeyDown(const FGeometry& Geometry, const FKeyEvent& Event) override;
 
 private:

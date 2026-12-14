@@ -189,7 +189,7 @@ float SCppEditorViewport::GetGutterWidth() const
     {
         return 42.f;
     }
-    const int32 DigitCount = FMath::Max(3, FString::FromInt(Layout->GetLineModels().Num()).Len());
+    const int32 DigitCount = FMath::Max(3, FString::FromInt(FirstLine + Layout->GetLineModels().Num()).Len());
     const TSharedRef<FSlateFontMeasure> Measure = FSlateApplication::Get().GetRenderer()->GetFontMeasureService();
     const FSlateFontInfo& Font = Layout->GetDefaultTextStyle().Font;
     const FVector2f NumberSize = Measure->Measure(FString::ChrN(DigitCount, TEXT('9')), Font);
@@ -263,7 +263,7 @@ int32 SCppEditorViewport::PaintDecorations(const FGeometry& Geometry, FSlateWind
 
         if (bFirstView)
         {
-            const FString Number = FString::FromInt(View.ModelIndex + 1);
+            const FString Number = FString::FromInt(FirstLine + View.ModelIndex + 1);
             const FVector2f NumberSize = FVector2f(Measure->Measure(Number, Font, Scale)) / Scale;
             const FVector2f Position(GutterWidth - GutterPadding - NumberSize.X, Top + (TextHeight - NumberSize.Y) * 0.5f);
             const FLinearColor NumberColor = FLinearColor(FColor(
