@@ -6,6 +6,7 @@
 #include "HAL/PlatformMisc.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/FileHelper.h"
+#include "Widgets/SWindow.h"
 #endif
 #include "CppEditorDocument.h"
 #include "CppEditorHost.h"
@@ -20,17 +21,21 @@
 #include "Input/Events.h"
 #include "Input/Reply.h"
 #include "InputCoreTypes.h"
+#include "Interfaces/IPluginManager.h"
+#include "Misc/CommandLine.h"
 #include "Misc/MessageDialog.h"
 #include "Misc/Paths.h"
 #include "Styling/CoreStyle.h"
 #include "Templates/UnrealTemplate.h"
 #include "Widgets/Input/SButton.h"
+#include "Widgets/Input/SMenuAnchor.h"
 #include "Widgets/Input/SEditableTextBox.h"
 #include "Widgets/Layout/SBorder.h"
 #include "Widgets/Layout/SBox.h"
 #include "Widgets/Layout/SConstraintCanvas.h"
 #include "Widgets/Layout/SScrollBar.h"
 #include "Widgets/SBoxPanel.h"
+#include "Widgets/SNullWidget.h"
 #include "Widgets/SOverlay.h"
 #include "Widgets/Text/SMultiLineEditableText.h"
 #include "Widgets/Text/STextBlock.h"
@@ -57,7 +62,23 @@ DECLARE_DELEGATE_RetVal_TwoParams(FReply, FOnCodeControlClick, const FGeometry&,
 class SCppCodeText final : public SMultiLineEditableText
 {
 public:
+    FSimpleDelegate OnActivated;
+    FSimpleDelegate OnDeactivated;
+
+    void OnFocusLost(const FFocusEvent& Event) override
+    {
+        OnDeactivated.ExecuteIfBound();
+        SMultiLineEditableText::OnFocusLost(Event);
+    }
+
     FOnCodeTyped OnTyped;
+
+    FReply OnFocusReceived(const FGeometry& Geometry, const FFocusEvent& Event) override
+    {
+        OnActivated.ExecuteIfBound();
+        return SMultiLineEditableText::OnFocusReceived(Geometry, Event);
+    }
+
     FOnCodeControlClick OnControlClick;
 
     FReply OnKeyChar(const FGeometry& Geometry, const FCharacterEvent& Event) override
@@ -412,12 +433,62 @@ FLinearColor SeverityColor(int32 Severity)
 }
 }
 
+namespace
+{
+// A notebook can create hundreds of widgets. No process is launched until
+// focus enters an editable fragment. Only the focused document is bound to
+// this client. Ordinary file tabs keep their own unsaved-document history.
+struct FFragmentSession
+{
+    FCliceClient Client;
+    TWeakPtr<SCppEditor> Active;
+
+    static TSharedRef<FFragmentSession> Find(const FString& Workspace, const FString& Executable)
+    {
+        check(IsInGameThread());
+        static TMap<FString, TWeakPtr<FFragmentSession>> Sessions;
+        const FString Key = DocumentKey(Workspace) + TEXT("\n") + DocumentKey(Executable);
+        if (auto Live = Sessions.FindRef(Key).Pin()) return Live.ToSharedRef();
+        for (auto It = Sessions.CreateIterator(); It; ++It)
+            if (!It.Value().IsValid()) It.RemoveCurrent();
+        auto Created = MakeShared<FFragmentSession>();
+        Sessions.Add(Key, Created);
+        return Created;
+    }
+};
+}
+
 struct SCppEditor::FState
 {
+    TSharedPtr<FCppEditorFragment> Fragment;
+    TSharedPtr<FFragmentSession> Session;
+    TSharedPtr<SMenuAnchor> CompletionAnchor;
+    TSharedPtr<SBox> CompletionBox;
+    bool bActive = false;
+    FString Suffix;
+    int32 LastVisibleLine = MAX_int32;
+    FCliceClient& Service() { return bActive ? Session->Client : Client; }
+    int32 FirstLabel() const { return Fragment ? 0 : HiddenLines; }
+    bool IsVisibleLine(int32 Line) const { return Line >= HiddenLines && Line <= LastVisibleLine; }
+
+    FString VisibleText() const
+    {
+        const FString& All = Document.GetText();
+        return All.Mid(Prefix.Len(), FMath::Max(0, All.Len() - Prefix.Len() - Suffix.Len()));
+    }
+    void CountLines(const FString& Visible)
+    {
+        if (!Fragment) return;
+        LastVisibleLine = HiddenLines;
+        for (const TCHAR C : Visible) if (C == '\n') ++LastVisibleLine;
+    }
+
     TSharedPtr<FCppEditorHost> Host;
     // LSP, retained drafts and navigation history use the whole file. Only the
     // Slate text widget and its decorations use positions relative to the body.
     FString LanguageServer;
+    FString Workspace;
+    bool bInitialBuffer = true;
     FString Prefix;
     int32 HiddenLines = 0;
 
@@ -427,7 +498,7 @@ struct SCppEditor::FState
         Prefix = MoveTemp(Text);
         HiddenLines = 0;
         for (TCHAR C : Prefix) if (C == TEXT('\n')) ++HiddenLines;
-        if (Viewport) Viewport->SetFirstLine(HiddenLines);
+        if (Viewport) Viewport->SetFirstLine(FirstLabel());
     }
 
     FTextLocation ToDocument(const FTextLocation& Position) const
@@ -451,6 +522,7 @@ struct SCppEditor::FState
     TOptional<FTextLocation> CompletionLocation;
     TOptional<FAutomaticCompletion> AutomaticCompletion;
     TOptional<FTextLocation> NavigationLocation;
+    TOptional<FTextLocation> DeferredDefinition;
     TArray<FNavigationPoint> BackHistory;
     TArray<FNavigationPoint> ForwardHistory;
     TOptional<double> PendingChangeTime;
@@ -468,18 +540,128 @@ SCppEditor::SCppEditor() : State(MakeUnique<FState>()) {}
 
 SCppEditor::~SCppEditor()
 {
-    State->Client.OnStatus.Unbind();
-    State->Client.OnDiagnostics.Unbind();
-    State->Client.OnCompletions.Unbind();
-    State->Client.OnSemanticTokens.Unbind();
-    State->Client.OnDefinitions.Unbind();
-    State->Client.OnDocumentLinks.Unbind();
+    if (State->Fragment)
+    {
+        ReleaseFragment(true);
+        return;
+    }
+    UnbindLanguageService();
     State->Client.Stop();
+}
+
+void SCppEditor::BindLanguageService()
+{
+    State->Service().OnStatus.BindSP(this, &SCppEditor::OnServerStatus);
+    State->Service().OnDiagnostics.BindSP(this, &SCppEditor::OnDiagnostics);
+    State->Service().OnCompletions.BindSP(this, &SCppEditor::OnCompletions);
+    State->Service().OnSemanticTokens.BindSP(this, &SCppEditor::OnSemanticTokens);
+    State->Service().OnDefinitions.BindSP(this, &SCppEditor::OnDefinitions);
+    State->Service().OnDocumentLinks.BindSP(this, &SCppEditor::OnDocumentLinks);
+}
+
+void SCppEditor::UnbindLanguageService()
+{
+    State->Service().OnStatus.Unbind();
+    State->Service().OnDiagnostics.Unbind();
+    State->Service().OnCompletions.Unbind();
+    State->Service().OnSemanticTokens.Unbind();
+    State->Service().OnDefinitions.Unbind();
+    State->Service().OnDocumentLinks.Unbind();
+}
+
+bool SCppEditor::IsReadOnly() const
+{
+    return !HasDocument() || (State->Fragment && State->Fragment->IsReadOnly.IsBound()
+        && State->Fragment->IsReadOnly.Execute());
+}
+
+void SCppEditor::ReleaseFragment(bool bDestroying)
+{
+    if (!State->bActive) return;
+    if (State->ServerTimer)
+    {
+        UnRegisterActiveTimer(State->ServerTimer.ToSharedRef());
+        State->ServerTimer.Reset();
+    }
+    UnbindLanguageService();
+    State->Service().CloseDocument();
+    State->Session->Active.Reset();
+    State->bActive = false;
+    if (bDestroying) return;
+    // Keep inactive cells proportional to their own text even after visiting
+    // every cell of a long Notebook.
+    const FString Visible = State->VisibleText();
+    State->SetPrefix(FString());
+    State->Suffix.Empty();
+    State->CountLines(Visible);
+    State->Document.SetHostBuffer(State->Document.GetPath(), Visible, Visible);
+    State->PendingChangeTime.Reset();
+    State->NavigationLocation.Reset();
+    State->ServerMessage = LOCTEXT("DeferredService", "Focus to start clice");
+    ClearCompletions();
+    ClearDiagnostics();
+    OnSemanticTokens({});
+}
+
+void SCppEditor::RefreshFragmentContext()
+{
+    FString Before, After;
+    State->Fragment->BuildContext.ExecuteIfBound(Before, After);
+    Before.ReplaceInline(TEXT("\r\n"), TEXT("\n"));
+    Before.ReplaceInline(TEXT("\r"), TEXT("\n"));
+    After.ReplaceInline(TEXT("\r\n"), TEXT("\n"));
+    After.ReplaceInline(TEXT("\r"), TEXT("\n"));
+    if (!Before.IsEmpty() && !Before.EndsWith(TEXT("\n"))) Before.AppendChar('\n');
+    if (!After.IsEmpty() && !After.StartsWith(TEXT("\n"))) After = TEXT("\n") + After;
+    State->SetPrefix(MoveTemp(Before));
+    State->Suffix = MoveTemp(After);
+}
+
+void SCppEditor::ActivateFragment(bool bFocus)
+{
+    if (!State->Session || !HasDocument() || (bFocus && IsReadOnly())) return;
+    if (State->bActive && State->Service().IsRunning())
+    {
+        // Re-entering the same cell after an external edit can change earlier
+        // cells or include directives without changing the visible text.
+        if (bFocus)
+        {
+            const FString Text = CodeText->GetText().ToString();
+            RefreshFragmentContext();
+            State->CountLines(Text);
+            State->Document.SetText(State->Prefix + Text + State->Suffix);
+            State->Service().ChangeDocument(State->Document.GetText());
+        }
+        return;
+    }
+    if (auto Previous = State->Session->Active.Pin()) Previous->ReleaseFragment();
+    State->Session->Active = SharedThis(this);
+    State->bActive = true;
+    BindLanguageService();
+    const FString Text = CodeText->GetText().ToString();
+    RefreshFragmentContext();
+    State->CountLines(Text);
+    State->Document.SetText(State->Prefix + Text + State->Suffix);
+    State->PendingChangeTime.Reset();
+    State->Service().OpenDocument(State->Document.GetPath(), State->Document.GetText());
+    if (!State->Service().IsRunning())
+    {
+        OnConnectClicked();
+    }
+    else
+    {
+        State->ServerMessage = State->Service().IsReady() ? LOCTEXT("SharedReady", "clice ready") : LOCTEXT("SharedStarting", "Starting clice");
+        State->ServerTimer = RegisterActiveTimer(PollPeriodSeconds,
+            FWidgetActiveTimerDelegate::CreateSP(this, &SCppEditor::TickLanguageServer));
+    }
 }
 
 void SCppEditor::Construct(const FArguments& InArgs)
 {
     State->Host = InArgs._Host;
+    State->Fragment = InArgs._Fragment;
+    check(!State->Fragment || State->Host);
+    State->Workspace = InArgs._WorkspaceRoot;
     State->LanguageServer = InArgs._CliceExecutable;
     if (State->LanguageServer.IsEmpty())
     {
@@ -490,17 +672,18 @@ void SCppEditor::Construct(const FArguments& InArgs)
         }
         else if (Configured.IsEmpty())
         {
-            const FString Installed = FPaths::ConvertRelativePathToFull(FPaths::ProjectPluginsDir() /
-                TEXT("UECppEditor/Binaries/ThirdParty/clice/bin/clice.exe"));
+            const auto Plugin = IPluginManager::Get().FindPlugin(TEXT("UECppEditor"));
+            const FString Root = Plugin ? Plugin->GetBaseDir() : FPaths::ProjectPluginsDir() / TEXT("UECppEditor");
+            const FString Installed = FPaths::ConvertRelativePathToFull(Root / TEXT("Binaries/ThirdParty/clice/bin/clice.exe"));
             if (FPaths::FileExists(Installed)) State->LanguageServer = Installed;
         }
     }
-    State->Client.OnStatus.BindSP(this, &SCppEditor::OnServerStatus);
-    State->Client.OnDiagnostics.BindSP(this, &SCppEditor::OnDiagnostics);
-    State->Client.OnCompletions.BindSP(this, &SCppEditor::OnCompletions);
-    State->Client.OnSemanticTokens.BindSP(this, &SCppEditor::OnSemanticTokens);
-    State->Client.OnDefinitions.BindSP(this, &SCppEditor::OnDefinitions);
-    State->Client.OnDocumentLinks.BindSP(this, &SCppEditor::OnDocumentLinks);
+    if (!State->Fragment) BindLanguageService();
+    else if (!State->LanguageServer.IsEmpty())
+    {
+        State->Session = FFragmentSession::Find(InArgs._WorkspaceRoot, State->LanguageServer);
+        State->ServerMessage = LOCTEXT("DeferredService", "Focus to start clice");
+    }
 
     ChildSlot
     [
@@ -510,7 +693,7 @@ void SCppEditor::Construct(const FArguments& InArgs)
             SNew(SBox)
             .Visibility(State->Host ? EVisibility::Collapsed : EVisibility::Visible)
             [
-                BuildToolbar(InArgs)
+                State->Host ? SNullWidget::NullWidget : BuildToolbar(InArgs)
             ]
         ]
         + SVerticalBox::Slot().FillHeight(1.f).Padding(6.f, 0.f)
@@ -527,7 +710,7 @@ void SCppEditor::Construct(const FArguments& InArgs)
         + SVerticalBox::Slot().AutoHeight().Padding(6.f, 3.f)
         [
             SNew(SHorizontalBox)
-            .Visibility(State->Host && State->LanguageServer.IsEmpty() ? EVisibility::Collapsed : EVisibility::Visible)
+            .Visibility((State->Fragment && State->Fragment->bCompact) || (State->Host && State->LanguageServer.IsEmpty()) ? EVisibility::Collapsed : EVisibility::Visible)
             + SHorizontalBox::Slot().FillWidth(1.f)
             [
                 SNew(STextBlock).Text(this, &SCppEditor::GetDocumentStatus)
@@ -550,7 +733,7 @@ void SCppEditor::Construct(const FArguments& InArgs)
     {
         OpenFile(InArgs._InitialFile);
     }
-    if (!State->LanguageServer.IsEmpty())
+    if (!State->Fragment && !State->LanguageServer.IsEmpty())
     {
         OnConnectClicked();
     }
@@ -641,8 +824,8 @@ TSharedRef<SWidget> SCppEditor::BuildCodeArea()
         .Marshaller(Marshaller)
         .CreateSlateTextLayout(ViewLayout->CreateFactory())
         .Justification(ETextJustify::InvariantLeft)
-        .HintText(LOCTEXT("SourceHint", "Open a source file to edit"))
-        .IsReadOnly_Lambda([this] { return !HasDocument(); })
+        .HintText(State->Fragment ? FText::GetEmpty() : LOCTEXT("SourceHint", "Open a source file to edit"))
+        .IsReadOnly(this, &SCppEditor::IsReadOnly)
         .HScrollBar(HorizontalBar)
         .VScrollBar(VerticalBar)
         .Margin(FMargin(4.f))
@@ -650,10 +833,48 @@ TSharedRef<SWidget> SCppEditor::BuildCodeArea()
         .OnTextChanged(this, &SCppEditor::OnCodeChanged)
         .OnCursorMoved(this, &SCppEditor::OnCursorMoved)
         .OnKeyDownHandler(this, &SCppEditor::OnCodeKeyDown);
+    if (State->Fragment) Text->OnActivated.BindSP(this, &SCppEditor::ActivateFragment, true);
     Text->OnTyped.BindSP(this, &SCppEditor::OnCharacterTyped);
     Text->OnControlClick.BindSP(this, &SCppEditor::OnCodeControlClick);
     CodeText = Text;
-    TSharedPtr<SOverlay> Overlay;
+    const auto Viewport = SAssignNew(State->Viewport, SCppEditorViewport)
+        .LayoutCapture(ViewLayout)
+        .CodeText(Text);
+
+    TSharedRef<SWidget> Input = Viewport;
+    if (State->Fragment && State->Fragment->bCompact)
+    {
+        // A one-line cell cannot fit an overlay inside its own bounds. Let
+        // Slate place the very same completion list in the window's popup
+        // layer without resizing the cell or taking focus from its text.
+        Text->OnDeactivated.BindSP(this, &SCppEditor::ClearCompletions);
+        Input = SAssignNew(State->CompletionAnchor, SMenuAnchor)
+            .Method(EPopupMethod::UseCurrentWindow)
+            .UseApplicationMenuStack(false)
+            .ShowMenuBackground(false)
+            .MenuContent(SAssignNew(State->CompletionBox, SBox).WidthOverride(CompletionMaxWidth)[BuildCompletions()])
+            [
+                Viewport
+            ];
+    }
+    else
+    {
+        TSharedPtr<SOverlay> Overlay;
+        Input = SAssignNew(Overlay, SOverlay)
+            + SOverlay::Slot()[Viewport]
+            + SOverlay::Slot()
+            [
+                SNew(SConstraintCanvas)
+                .Visibility(EVisibility::SelfHitTestInvisible)
+                + SConstraintCanvas::Slot()
+                .Alignment(FVector2D::ZeroVector)
+                .Offset(TAttribute<FMargin>::CreateSP(this, &SCppEditor::GetCompletionPlacement))
+                [
+                    BuildCompletions()
+                ]
+            ];
+        CodeOverlay = Overlay;
+    }
 
     TSharedRef<SWidget> Area = SNew(SBorder)
         .BorderImage(&CodeBackground)
@@ -663,38 +884,11 @@ TSharedRef<SWidget> SCppEditor::BuildCodeArea()
             + SVerticalBox::Slot().FillHeight(1.f)
             [
                 SNew(SHorizontalBox)
-                + SHorizontalBox::Slot().FillWidth(1.f)
-                [
-                    SAssignNew(Overlay, SOverlay)
-                    + SOverlay::Slot()
-                    [
-                        SAssignNew(State->Viewport, SCppEditorViewport)
-                        .LayoutCapture(ViewLayout)
-                        .CodeText(Text)
-                    ]
-                    + SOverlay::Slot()
-                    [
-                        SNew(SConstraintCanvas)
-                        .Visibility(EVisibility::SelfHitTestInvisible)
-                        + SConstraintCanvas::Slot()
-                        .Alignment(FVector2D::ZeroVector)
-                        .Offset(TAttribute<FMargin>::CreateSP(this, &SCppEditor::GetCompletionPlacement))
-                        [
-                            BuildCompletions()
-                        ]
-                    ]
-                ]
-                + SHorizontalBox::Slot().AutoWidth()
-                [
-                    VerticalBar
-                ]
+                + SHorizontalBox::Slot().FillWidth(1.f)[Input]
+                + SHorizontalBox::Slot().AutoWidth()[VerticalBar]
             ]
-            + SVerticalBox::Slot().AutoHeight()
-            [
-                HorizontalBar
-            ]
+            + SVerticalBox::Slot().AutoHeight()[HorizontalBar]
         ];
-    CodeOverlay = Overlay;
     return Area;
 }
 
@@ -841,6 +1035,12 @@ bool SCppEditor::NavigateTo(const FString& Path, int32 Line, int32 Column, bool 
         const FTextLocation Location = FindLine(State->Document.GetText(), Line, LineText)
             ? FTextLocation(Line, FMath::Clamp(Column, 0, LineText.Len()))
             : FTextLocation();
+        if (State->Fragment && !State->IsVisibleLine(Location.GetLineIndex()))
+        {
+            // The callback may replace this view. Do not touch the old cursor afterwards.
+            return State->Fragment->OnContextLocation.IsBound() &&
+                State->Fragment->OnContextLocation.Execute(Location.GetLineIndex(), Location.GetOffset());
+        }
         if (Location.GetLineIndex() < State->HiddenLines && State->Host)
         {
             State->Host->ExpandIncludes.ExecuteIfBound();
@@ -913,7 +1113,7 @@ bool SCppEditor::SaveDocument()
     }
 
     FlushChanges();
-    State->Client.DocumentSaved();
+    State->Service().DocumentSaved();
     State->DocumentMessage = LOCTEXT("Saved", "Saved");
     return true;
 }
@@ -962,8 +1162,8 @@ bool SCppEditor::ConfirmClose()
             State->DocumentMessage = FText::AsCultureInvariant(Error);
             return false;
         }
-        State->Client.DocumentSaved(It.Value().Document.GetPath());
-        State->Client.CloseDocument(It.Value().Document.GetPath());
+        State->Service().DocumentSaved(It.Value().Document.GetPath());
+        State->Service().CloseDocument(It.Value().Document.GetPath());
         It.RemoveCurrent();
     }
     return true;
@@ -976,7 +1176,7 @@ bool SCppEditor::HasDocument() const
 
 FString SCppEditor::GetWorkspacePath() const
 {
-    const FString Workspace = ReadPath(WorkspaceInput->GetText().ToString());
+    const FString Workspace = ReadPath(State->Host ? State->Workspace : WorkspaceInput->GetText().ToString());
     return FPaths::ConvertRelativePathToFull(Workspace.IsEmpty() ? FPaths::ProjectDir() : Workspace);
 }
 
@@ -984,6 +1184,15 @@ void SCppEditor::ShowHostBuffer(const FString& AbsolutePath, const FString& Draf
 {
     check(State->Host);
     FlushChanges();
+    if (State->Fragment)
+    {
+        // Avoid building the preceding cells for every inactive Notebook widget.
+        if (State->bActive) RefreshFragmentContext();
+        State->CountLines(Draft);
+        State->Document.SetHostBuffer(AbsolutePath, State->Prefix + Draft + State->Suffix, State->Prefix + Saved + State->Suffix);
+        ShowDocument();
+        return;
+    }
     // A diagnostic in the visible file should move the caret without
     // destroying the active text widget and its undo stack.
     FString Prefix = State->Host->HiddenPrefix.IsBound() ? State->Host->HiddenPrefix.Execute() : FString();
@@ -1004,11 +1213,12 @@ void SCppEditor::ShowHostBuffer(const FString& AbsolutePath, const FString& Draf
 void SCppEditor::ForgetHostBuffer(const FString& AbsolutePath)
 {
     check(State->Host);
-    State->Client.CloseDocument(AbsolutePath);
+    State->Service().CloseDocument(AbsolutePath);
     if (HasDocument() && FPaths::IsSamePath(AbsolutePath, State->Document.GetPath()))
     {
         State->PendingChangeTime.Reset();
         State->SetPrefix({});
+        State->Suffix.Reset();
         State->Document.SetHostBuffer(FString(), FString(), FString());
         ShowDocument();
     }
@@ -1024,16 +1234,16 @@ void SCppEditor::NotifyHostSaved(const FString& AbsolutePath)
         const FString Saved = State->Document.GetText();
         State->Document.SetHostBuffer(AbsolutePath, Saved, Saved);
     }
-    State->Client.DocumentSaved(AbsolutePath);
+    State->Service().DocumentSaved(AbsolutePath);
     if (!bCurrent)
     {
-        State->Client.CloseDocument(AbsolutePath);
+        State->Service().CloseDocument(AbsolutePath);
     }
 }
 
 bool SCppEditor::IsLanguageServerReady() const
 {
-    return State->Client.IsReady();
+    return State->Service().IsReady();
 }
 
 void SCppEditor::GoToDefinition()
@@ -1048,27 +1258,29 @@ void SCppEditor::ShowDocument(bool bKeepPreviousOpen)
     State->PendingChangeTime.Reset();
     State->NavigationLocation.Reset();
     State->DocumentMessage = FText::GetEmpty();
-    FileInput->SetText(FText::AsCultureInvariant(State->Document.GetPath()));
+    if (FileInput) FileInput->SetText(FText::AsCultureInvariant(State->Document.GetPath()));
     {
         TGuardValue<bool> Guard(State->bUpdatingText, true);
         const bool bHadCodeFocus = CodeText->HasKeyboardFocus();
         // A new text widget keeps undo entries from one source file out of the next file.
-        CodeArea->SetContent(BuildCodeArea());
-        State->Viewport->SetFirstLine(State->HiddenLines);
-        CodeText->SetText(FText::AsCultureInvariant(State->Document.GetText().Mid(State->Prefix.Len())));
+        if (!State->bInitialBuffer) CodeArea->SetContent(BuildCodeArea());
+        State->bInitialBuffer = false;
+        State->Viewport->SetFirstLine(State->FirstLabel());
+        CodeText->SetText(FText::AsCultureInvariant(State->VisibleText()));
         CodeText->GoTo(FTextLocation());
         if (bHadCodeFocus)
         {
             FocusCode();
         }
     }
+    if (State->Fragment && !State->bActive) return;
     if (HasDocument())
     {
-        State->Client.OpenDocument(State->Document.GetPath(), State->Document.GetText(), bKeepPreviousOpen);
+        State->Service().OpenDocument(State->Document.GetPath(), State->Document.GetText(), bKeepPreviousOpen);
     }
     else
     {
-        State->Client.CloseDocument();
+        State->Service().CloseDocument();
     }
 }
 
@@ -1087,16 +1299,23 @@ void SCppEditor::OnCodeChanged(const FText& Text)
             State->SetPrefix(State->Host->HiddenPrefix.Execute());
         }
     }
-    State->Document.SetText(State->Prefix + Text.ToString());
+    State->CountLines(Text.ToString());
+    State->Document.SetText(State->Prefix + Text.ToString() + State->Suffix);
     State->DocumentMessage = FText::GetEmpty();
     State->NavigationLocation.Reset();
     ClearCompletions();
     ClearDiagnostics();
-    State->PendingChangeTime = FPlatformTime::Seconds() + ChangeDelaySeconds;
+    if (!State->Fragment || State->bActive)
+        State->PendingChangeTime = FPlatformTime::Seconds() + ChangeDelaySeconds;
 }
 
 void SCppEditor::OnCursorMoved(const FTextLocation& Location)
 {
+    if (State->DeferredDefinition.IsSet() && !(State->DeferredDefinition.GetValue() == Location))
+    {
+        State->DeferredDefinition.Reset();
+        State->DocumentMessage = FText::GetEmpty();
+    }
     if (State->CompletionLocation.IsSet() && !(State->CompletionLocation.GetValue() == Location))
     {
         ClearCompletions();
@@ -1115,21 +1334,27 @@ void SCppEditor::FlushChanges()
         // ChangeDocument invalidates its old response synchronously. The editor remaps its
         // rendered spans locally until an authoritative result arrives for the new version.
         TGuardValue<bool> Guard(State->bSendingDocumentChange, true);
-        State->Client.ChangeDocument(State->Document.GetText());
+        State->Service().ChangeDocument(State->Document.GetText());
     }
 }
 
 EActiveTimerReturnType SCppEditor::TickLanguageServer(double, float)
 {
     const double Now = FPlatformTime::Seconds();
-    if (State->PendingChangeTime.IsSet() && (!State->Client.IsReady() || Now >= State->PendingChangeTime.GetValue()))
+    if (State->PendingChangeTime.IsSet() && (!State->Service().IsReady() || Now >= State->PendingChangeTime.GetValue()))
     {
         FlushChanges();
     }
-    State->Client.Tick();
-    if (State->Client.IsRunning())
+    State->Service().Tick();
+    if (State->Service().IsRunning())
     {
-        if (State->AutomaticCompletion.IsSet() && Now >= State->AutomaticCompletion->Due)
+        if (State->Service().IsReady() && State->DeferredDefinition.IsSet())
+        {
+            const FTextLocation Location = State->DeferredDefinition.GetValue();
+            State->DeferredDefinition.Reset();
+            RequestDefinition(Location);
+        }
+        if (State->Service().IsReady() && State->AutomaticCompletion.IsSet() && Now >= State->AutomaticCompletion->Due)
         {
             const FAutomaticCompletion Pending = MoveTemp(State->AutomaticCompletion.GetValue());
             State->AutomaticCompletion.Reset();
@@ -1153,7 +1378,7 @@ EActiveTimerReturnType SCppEditor::TickLanguageServer(double, float)
 
 FReply SCppEditor::OnConnectClicked()
 {
-    const FString Executable = ReadPath(ExecutableInput->GetText().ToString());
+    const FString Executable = ReadPath(State->Host ? State->LanguageServer : ExecutableInput->GetText().ToString());
     if (Executable.IsEmpty())
     {
         State->ServerMessage = LOCTEXT("MissingConnectionPaths", "Enter the workspace and clice executable paths.");
@@ -1166,7 +1391,7 @@ FReply SCppEditor::OnConnectClicked()
     State->NavigationLocation.Reset();
     OnSemanticTokens({});
     FlushChanges();
-    if (State->Client.Start(FPaths::ConvertRelativePathToFull(Workspace, Executable), Workspace)
+    if (State->Service().Start(FPaths::ConvertRelativePathToFull(Workspace, Executable), Workspace)
         && !State->ServerTimer.IsValid())
     {
         State->ServerTimer = RegisterActiveTimer(PollPeriodSeconds,
@@ -1182,7 +1407,7 @@ FReply SCppEditor::OnDisconnectClicked()
     State->NavigationLocation.Reset();
     OnSemanticTokens({});
     FlushChanges();
-    State->Client.Stop();
+    State->Service().Stop();
     State->ServerMessage = LOCTEXT("ServerDisconnected", "clice disconnected");
     return FReply::Handled();
 }
@@ -1254,11 +1479,19 @@ FReply SCppEditor::OnCodeKeyDown(const FGeometry& Geometry, const FKeyEvent& Eve
     const FKey Key = Event.GetKey();
     if (Event.IsControlDown() && Key == EKeys::S)
     {
+        // Asset toolkits own Ctrl+S. Do not swallow it or write a virtual .cpp file.
+        if (State->Fragment && !State->Host->OnSave.IsBound()) return FReply::Unhandled();
         return OnSaveClicked();
     }
     if (Event.IsControlDown() && Key == EKeys::SpaceBar)
     {
-        RequestCompletion(ECliceCompletionTrigger::Invoked, FString());
+        ActivateFragment();
+        if (State->bActive && !IsReadOnly() && State->Service().IsRunning() && !State->Service().IsReady())
+        {
+            ClearCompletions();
+            State->AutomaticCompletion = FAutomaticCompletion{CodeText->GetCursorLocation(), 0., {}};
+        }
+        else RequestCompletion(ECliceCompletionTrigger::Invoked, FString());
         return FReply::Handled();
     }
     if (Key == EKeys::F12)
@@ -1287,7 +1520,7 @@ FReply SCppEditor::OnCodeKeyDown(const FGeometry& Geometry, const FKeyEvent& Eve
             return ApplyCompletion(State->Completions[State->SelectedCompletion]);
         }
     }
-    if (Key == EKeys::Tab && !Event.IsControlDown() && !Event.IsAltDown() && HasDocument())
+    if (Key == EKeys::Tab && !Event.IsControlDown() && !Event.IsAltDown() && !IsReadOnly())
     {
         ClearCompletions();
         if (const TSharedPtr<FSlateTextLayout> Layout = State->ViewLayout->Get())
@@ -1301,7 +1534,7 @@ FReply SCppEditor::OnCodeKeyDown(const FGeometry& Geometry, const FKeyEvent& Eve
 
 FReply SCppEditor::OnCodeControlClick(const FGeometry& Geometry, const FPointerEvent& Event)
 {
-    if (!HasDocument() || !State->Client.IsReady())
+    if (!HasDocument() || !State->Service().IsReady())
     {
         return FReply::Unhandled();
     }
@@ -1323,17 +1556,26 @@ FReply SCppEditor::OnCodeControlClick(const FGeometry& Geometry, const FPointerE
 
 void SCppEditor::RequestDefinition(const FTextLocation& ViewLocation)
 {
+    ActivateFragment();
     const FTextLocation Location = State->ToDocument(ViewLocation);
     ClearCompletions();
     State->NavigationLocation.Reset();
     State->bWaitingForDocumentLink = false;
-    if (!HasDocument() || !State->Client.IsReady())
+    // An explicit query may itself start the lazy client. Keep that first
+    // action until the handshake completes, unless the user edits or moves.
+    if (State->bActive && !State->Service().IsReady() && State->Service().IsRunning())
+    {
+        State->DeferredDefinition = ViewLocation;
+        State->DocumentMessage = LOCTEXT("StartingDefinition", "Waiting for clice to find definition…");
+        return;
+    }
+    if (!HasDocument() || !State->Service().IsReady())
     {
         State->DocumentMessage = LOCTEXT("DefinitionUnavailable", "Connect clice to go to a definition.");
         return;
     }
     FlushChanges();
-    if (State->Client.RequestDefinition(Location.GetLineIndex(), Location.GetOffset()))
+    if (State->Service().RequestDefinition(Location.GetLineIndex(), Location.GetOffset()))
     {
         State->NavigationLocation = Location;
         State->DocumentMessage = LOCTEXT("DefinitionPending", "Finding definition…");
@@ -1357,7 +1599,7 @@ void SCppEditor::OnDefinitions(const TArray<FCliceLocation>& Definitions)
             return;
         }
     }
-    if (IsIncludeLine(State->Document.GetText(), Location.GetLineIndex()) && State->Client.RequestDocumentLinks())
+    if (IsIncludeLine(State->Document.GetText(), Location.GetLineIndex()) && State->Service().RequestDocumentLinks())
     {
         State->bWaitingForDocumentLink = true;
         return;
@@ -1409,12 +1651,13 @@ void SCppEditor::OnDiagnostics(const TArray<FCliceDiagnostic>& Diagnostics)
     State->Diagnostics.Reset(Diagnostics.Num());
     for (const FCliceDiagnostic& Diagnostic : Diagnostics)
     {
+        if (State->Fragment && !State->IsVisibleLine(Diagnostic.Line)) continue;
         State->Diagnostics.Add(MakeShared<FCliceDiagnostic>(Diagnostic));
     }
     TArray<FCliceDiagnostic> Visible;
     for (auto Diagnostic : Diagnostics)
     {
-        if (Diagnostic.Line < State->HiddenLines) continue;
+        if (!State->IsVisibleLine(Diagnostic.Line)) continue;
         Diagnostic.Line -= State->HiddenLines;
         Diagnostic.EndLine -= State->HiddenLines;
         Visible.Add(MoveTemp(Diagnostic));
@@ -1436,22 +1679,22 @@ void SCppEditor::ClearDiagnostics()
 void SCppEditor::OnSemanticTokens(const TArray<FCliceSemanticToken>& Tokens)
 {
     if (State->bSendingDocumentChange ||
-        (State->PendingChangeTime.IsSet() && State->Client.IsRunning()) || !State->SyntaxMarshaller)
+        (State->PendingChangeTime.IsSet() && State->Service().IsRunning()) || !State->SyntaxMarshaller)
     {
         return;
     }
     TArray<FCliceSemanticToken> Visible;
-    if (State->HiddenLines)
+    if (State->HiddenLines || State->Fragment)
     {
         Visible.Reserve(Tokens.Num());
         for (const auto& Token : Tokens)
         {
-            if (Token.Line < State->HiddenLines) continue;
+            if (!State->IsVisibleLine(Token.Line)) continue;
             Visible.Add_GetRef(Token).Line -= State->HiddenLines;
         }
     }
-    const bool bChanged = State->HiddenLines
-        ? State->SyntaxMarshaller->SetSemanticTokens(Visible, State->Document.GetText().Mid(State->Prefix.Len()))
+    const bool bChanged = State->HiddenLines || State->Fragment
+        ? State->SyntaxMarshaller->SetSemanticTokens(Visible, State->VisibleText())
         : State->SyntaxMarshaller->SetSemanticTokens(Tokens, State->Document.GetText());
     if (bChanged)
     {
@@ -1462,7 +1705,7 @@ void SCppEditor::OnSemanticTokens(const TArray<FCliceSemanticToken>& Tokens)
 
 bool SCppEditor::CanRequestCompletion() const
 {
-    return HasDocument() && State->Client.IsReady();
+    return !IsReadOnly() && State->Service().IsReady();
 }
 
 void SCppEditor::OnCharacterTyped(TCHAR Character)
@@ -1488,7 +1731,7 @@ void SCppEditor::OnCharacterTyped(TCHAR Character)
         }
         TriggerCharacter.Reset();
     }
-    else if (!State->Client.IsCompletionTriggerCharacter(TriggerCharacter))
+    else if (!State->Service().IsCompletionTriggerCharacter(TriggerCharacter))
     {
         if (!FChar::IsAlnum(Character) && Character != TEXT('_'))
         {
@@ -1516,7 +1759,7 @@ void SCppEditor::RequestCompletion(ECliceCompletionTrigger Trigger, const FStrin
     ClearCompletions();
     FlushChanges();
     const FTextLocation Location = CodeText->GetCursorLocation();
-    if (State->Client.RequestCompletion(Location.GetLineIndex() + State->HiddenLines, Location.GetOffset(), Trigger, TriggerCharacter))
+    if (State->Service().RequestCompletion(Location.GetLineIndex() + State->HiddenLines, Location.GetOffset(), Trigger, TriggerCharacter))
     {
         State->CompletionLocation = Location;
     }
@@ -1541,15 +1784,27 @@ void SCppEditor::OnCompletions(const TArray<FCliceCompletion>& Completions)
     {
         CompletionList->SetSelection(State->Completions[0], ESelectInfo::Direct);
         CompletionList->RequestScrollIntoView(State->Completions[0]);
+        if (State->CompletionAnchor)
+        {
+            State->CompletionBox->SetHeightOverride(FMath::Min(CompletionMaxHeight, CompletionRowHeight * State->Completions.Num() + 4.f));
+            State->CompletionAnchor->SetIsOpen(true, false);
+        }
     }
     else
     {
+        if (State->CompletionAnchor) State->CompletionAnchor->SetIsOpen(false);
         State->CompletionLocation.Reset();
     }
 }
 
 void SCppEditor::ClearCompletions()
 {
+    if (State->CompletionAnchor && State->CompletionAnchor->IsOpen()) State->CompletionAnchor->SetIsOpen(false);
+    if (State->DeferredDefinition.IsSet())
+    {
+        State->DeferredDefinition.Reset();
+        State->DocumentMessage = FText::GetEmpty();
+    }
     State->AutomaticCompletion.Reset();
     State->CompletionLocation.Reset();
     if (!State->Completions.IsEmpty())
@@ -1562,7 +1817,7 @@ void SCppEditor::ClearCompletions()
 
 FReply SCppEditor::ApplyCompletion(TSharedPtr<FCliceCompletion> Completion)
 {
-    if (!Completion.IsValid() || !State->CompletionLocation.IsSet())
+    if (IsReadOnly() || !Completion.IsValid() || !State->CompletionLocation.IsSet())
     {
         return FReply::Handled();
     }
@@ -1650,6 +1905,12 @@ FReply SCppEditor::ApplyCompletion(TSharedPtr<FCliceCompletion> Completion)
         }
     }
 
+    if (State->Fragment && (Edits[0].BeginOffset < State->Prefix.Len() ||
+        Edits.Last().EndOffset > Source.Len() - State->Suffix.Len()))
+    {
+        // Do not partly apply an edit which also changes the hidden wrapper.
+        return Reject();
+    }
     if (Edits[0].Start.GetLineIndex() < State->HiddenLines && State->Host)
     {
         State->Host->ExpandIncludes.ExecuteIfBound();
@@ -1713,6 +1974,7 @@ EVisibility SCppEditor::GetCompletionVisibility() const
     {
         return EVisibility::Collapsed;
     }
+    if (State->CompletionAnchor) return EVisibility::Visible;
     const FMargin Placement = GetCompletionPlacement();
     return Placement.Right > 0.f && Placement.Bottom > 0.f ? EVisibility::Visible : EVisibility::Collapsed;
 }
@@ -1725,6 +1987,7 @@ FText SCppEditor::GetDocumentStatus() const
     }
 
     const FTextLocation Location = CodeText->GetCursorLocation();
+    if (State->Fragment) return State->DocumentMessage;
     const FString FileName = FPaths::GetCleanFilename(State->Document.GetPath());
     return FText::Format(LOCTEXT("FileStatus", "{0}{1}  ·  Ln {2}, Col {3}  {4}"),
         FText::AsCultureInvariant(FileName),
@@ -1790,4 +2053,5 @@ TSharedRef<ITableRow> SCppEditor::GenerateCompletionRow(TSharedPtr<FCliceComplet
 
 #if WITH_DEV_AUTOMATION_TESTS && PLATFORM_WINDOWS
 #include "Tests/SCppEditorDraftRefreshTest.inl"
+#include "Tests/SCppEditorFragmentTest.inl"
 #endif

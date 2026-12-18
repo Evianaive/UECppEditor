@@ -27,8 +27,11 @@ UE 5.9 的独立 Win64 C++ 编辑器插件。UE Editor 标签页和独立 Slate 
 
 - 不带 `-WithClice` 可以只构建编辑器，仍有行号、语法高亮和多文件草稿。需要时可再运行 `-CliceOnly`。
 - `-WithClice` 从 [clice 官方 v1.0.0](https://github.com/clice-io/clice/releases/tag/v1.0.0) 下载安装已验证的 x86_64 Windows 包，校验 SHA-256，保留完整的资源头和许可证。已有安装会保留。离线安装可用 `-CliceZip 'D:\Path\To\clice-1.0.0.x86_64-w64-mingw32.zip'`。
-- 语言服务优先使用启动参数 `-Clice=绝对路径`，其次是环境变量 `UECPPEDITOR_CLICE`，最后在 `Plugins/UECppEditor/Binaries/ThirdParty/clice/bin/clice.exe` 查找。只使用可信工程、插件和语言服务。
+- 语言服务优先使用启动参数 `-Clice=绝对路径`，其次是环境变量 `UECPPEDITOR_CLICE`，两项都未指定时从实际加载的插件目录查找 `Binaries/ThirdParty/clice/bin/clice.exe`。只使用可信工程、插件和语言服务。
 - 重启 UE，再打开新版 [UECling](https://github.com/Evianaive/UECling/tree/integration/uecling-editor-ue59) 脚本资产。宿主会自动发现 `UECppEditor.Hosted.v1`，无需为切换编辑器而重编 UECling。旧版 UECling 需要先升级到支持运行时发现的版本。禁用或移除本插件时仍可使用 UECling 内置编辑器。
+- 本实验分支另提供 `UECppEditor.Fragment.v1`，配套 UECling 可在 Notebook、脚本类、结构体和蓝图节点中嵌入同一个 `SCppEditor`。既有文件接口的名称、虚函数布局和回调保持兼容。旧版 UECling 不会调用新接口。
+- 片段以虚拟 C++ 文档参与分析。宿主提供可见内容、只读状态、上下文和跳转回调。聚焦可写片段或显式请求补全和导航时才启动服务。同一工作区、同一语言服务程序下的片段只在当前视图上分析。焦点切换时关闭旧文档并复用进程，独立文件编辑器仍维护自己的多文件草稿。
+- 函数体只显示可编辑范围，跨入隐藏部分的补全修改会整次拒绝。紧凑模式在当前窗口中弹出补全列表。`Ctrl+S` 交给资产工具包处理。
 - UECling 为脚本生成编译数据库。完成首次成功构建后，试试 `F12` 跳转到定义、`Alt+←/→` 返回或前进、`Ctrl+Space` 补全。脚本的 include 折叠只改变显示，传给 clice 的始终是完整文件。
 
 如果单独使用 **Window → C++ Editor**，请按下面的独立标签页教程配置工作区和编译数据库。

@@ -28,6 +28,7 @@ public:
         SLATE_ARGUMENT(FString, CliceExecutable)
         SLATE_ARGUMENT(FString, InitialFile)
         SLATE_ARGUMENT(TSharedPtr<FCppEditorHost>, Host)
+        SLATE_ARGUMENT(TSharedPtr<FCppEditorFragment>, Fragment)
     SLATE_END_ARGS()
 
     SCppEditor();
@@ -61,6 +62,8 @@ public:
 private:
 #if WITH_DEV_AUTOMATION_TESTS && PLATFORM_WINDOWS
     friend class FCppEditorDraftRefreshScenario;
+    friend class FCppEditorFragmentTest;
+    friend class FCppEditorFragmentScenario;
 #endif
     struct FState;
     TUniquePtr<FState> State;
@@ -80,6 +83,12 @@ private:
     TSharedRef<SWidget> BuildCompletions();
     FString GetWorkspacePath() const;
     void ShowDocument(bool bKeepPreviousOpen = false);
+    void RefreshFragmentContext();
+    void ActivateFragment(bool bFocus = false);
+    void ReleaseFragment(bool bDestroying = false);
+    void BindLanguageService();
+    void UnbindLanguageService();
+    bool IsReadOnly() const;
     bool NavigateTo(const FString& Path, int32 Line, int32 Column, bool bRecordHistory = true);
     void NavigateHistory(bool bForward);
     void FocusCode();

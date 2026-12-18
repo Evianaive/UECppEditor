@@ -6,6 +6,6 @@ public class CppEditorSlate : ModuleRules
     {
         PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
         PublicDependencyModuleNames.AddRange(new[] { "Core", "Slate", "SlateCore" });
-        PrivateDependencyModuleNames.AddRange(new[] { "CppEditorCore", "InputCore" });
+        PrivateDependencyModuleNames.AddRange(new[] { "CppEditorCore", "InputCore", "Projects" });
     }
 }
