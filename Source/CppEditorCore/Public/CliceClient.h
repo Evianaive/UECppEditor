@@ -34,6 +34,17 @@ struct FCliceCompletion
     FString Detail;
     TOptional<FCliceRange> Replacement;
     TArray<FCliceTextEdit> AdditionalEdits;
+    // LSP labelDetails is display-only. In particular it is never inserted.
+    FString Parameters;
+    FString Description;
+    int32 Kind = 0;
+};
+
+struct FCliceSignatureHelp
+{
+    FString Label;
+    int32 Start = INDEX_NONE;
+    int32 End = INDEX_NONE;
 };
 
 enum class ECliceCompletionTrigger : uint8
@@ -69,6 +80,7 @@ struct FCliceSemanticToken
 DECLARE_DELEGATE_OneParam(FCliceStatusHandler, const FString&);
 DECLARE_DELEGATE_OneParam(FCliceDiagnosticsHandler, const TArray<FCliceDiagnostic>&);
 DECLARE_DELEGATE_OneParam(FCliceCompletionsHandler, const TArray<FCliceCompletion>&);
+DECLARE_DELEGATE_OneParam(FCliceSignatureHandler, const FCliceSignatureHelp&);
 DECLARE_DELEGATE_OneParam(FCliceDefinitionsHandler, const TArray<FCliceLocation>&);
 DECLARE_DELEGATE_OneParam(FCliceDocumentLinksHandler, const TArray<FCliceDocumentLink>&);
 DECLARE_DELEGATE_OneParam(FCliceSemanticTokensHandler, const TArray<FCliceSemanticToken>&);
@@ -100,12 +112,14 @@ public:
     bool RequestCompletion(int32 Line, int32 Utf16Character,
         ECliceCompletionTrigger Trigger = ECliceCompletionTrigger::Invoked, const FString& TriggerCharacter = {});
     bool RequestDefinition(int32 Line, int32 Utf16Character);
+    bool RequestSignatureHelp(int32 Line, int32 Utf16Character);
     bool SupportsDocumentLinks() const;
     bool RequestDocumentLinks();
 
     FCliceStatusHandler OnStatus;
     FCliceDiagnosticsHandler OnDiagnostics;
     FCliceCompletionsHandler OnCompletions;
+    FCliceSignatureHandler OnSignatureHelp;
     // Each delegate reports a completed request. Document changes cancel outstanding navigation requests.
     FCliceDefinitionsHandler OnDefinitions;
     FCliceDocumentLinksHandler OnDocumentLinks;

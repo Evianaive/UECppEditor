@@ -52,6 +52,8 @@ bool FCppEditorFragmentTest::RunTest(const FString&)
     Extra.Text = TEXT("// prelude\n");
     const auto TryApply = [&]
     {
+        View->CodeText->GoTo(FTextLocation(0, 10));
+        View->State->Completions = { Completion };
         View->State->CompletionLocation = FTextLocation(0, 10);
         View->ApplyCompletion(Completion);
     };
@@ -71,6 +73,32 @@ bool FCppEditorFragmentTest::RunTest(const FString&)
     TestEqual(TEXT("Only the completed visible text is published"), Written, FString(TEXT("return Score;")));
     TestEqual(TEXT("No hidden text lost"), View->State->Document.GetText(),
         FString(TEXT("struct Script {\nint Evaluate() {\nreturn Score;\n}\nint Score;\n};")));
+    const FString Existing = TEXT("return Credit (7);");
+    View->CodeText->SetText(FText::FromString(Existing));
+    const FTextLocation Middle(0, 9);
+    View->CodeText->GoTo(Middle);
+    const auto Call = MakeShared<FCliceCompletion>();
+    Call->Label = TEXT("Credit");
+    Call->InsertText = TEXT("Credit()");
+    Call->Parameters = TEXT("(int Points)");
+    Call->Replacement = FCliceRange{2, 7, 2, 9};
+    View->State->CompletionLocation = Middle;
+    View->State->Completions = { Call };
+    const int32 BeforeClick = Changes;
+    View->ApplyCompletion(Completion);
+    TestTrue(TEXT("Click from an older result cannot edit the new list"), Changes == BeforeClick &&
+        View->State->Completions.Contains(Call));
+    View->ApplyCompletion(Call);
+    TestTrue(TEXT("Middle-of-word acceptance preserves whitespace and arguments"),
+        View->CodeText->GetText().ToString() == Existing && View->CodeText->GetCursorLocation() == FTextLocation(0, 13));
+    View->CodeText->SetText(INVTEXT("return Cr;"));
+    View->CodeText->GoTo(Middle);
+    View->State->CompletionLocation = Middle;
+    View->State->Completions = { Call };
+    View->ApplyCompletion(Call);
+    TestTrue(FString::Printf(TEXT("Argument placeholder stays local to the body without inserting UI text (%s, column %d)"),
+        *Written, View->CodeText->GetCursorLocation().GetOffset()),
+        Written == TEXT("return Credit();") && View->CodeText->GetCursorLocation() == FTextLocation(0, 14));
     const FModifierKeysState Ctrl(false, false, true, false, false, false, false, false, false);
     TestFalse(TEXT("Asset toolkit owns Ctrl+S"),
         View->OnCodeKeyDown(FGeometry(), FKeyEvent(EKeys::S, Ctrl, 0u, false, 0, 0)).IsEventHandled());
@@ -161,6 +189,9 @@ public:
             });
             if (!Test.TestNotNull(TEXT("Ctrl+Space suggests ApplyBonus"), Item)) return true;
             const auto Selected = *Item;
+            Test.TestTrue(TEXT("clice supplies parameter and result separately from the insertion"),
+                Selected->Parameters.Contains(TEXT("int X")) && Selected->Description == TEXT("int") &&
+                Selected->InsertText == TEXT("ApplyBonus()"));
             View.ApplyCompletion(Selected);
             Test.TestFalse(TEXT("Accept closes the list"), State.CompletionAnchor->IsOpen());
             Test.AddInfo(FString::Printf(TEXT("Ctrl+Space published '%s'"), *Written));

@@ -246,6 +246,12 @@ FCliceCompletion ReadCompletion(const FJsonObject& Item, const TSharedPtr<FJsonO
     FCliceCompletion Completion;
     Item.TryGetStringField(TEXT("label"), Completion.Label);
     Item.TryGetStringField(TEXT("detail"), Completion.Detail);
+    Item.TryGetNumberField(TEXT("kind"), Completion.Kind);
+    if (const auto Label = ObjectField(Item, TEXT("labelDetails")))
+    {
+        Label->TryGetStringField(TEXT("detail"), Completion.Parameters);
+        Label->TryGetStringField(TEXT("description"), Completion.Description);
+    }
     const TSharedPtr<FJsonObject> TextEdit = ObjectField(Item, TEXT("textEdit"));
     TSharedPtr<FJsonObject> Replacement;
     if (TextEdit)
@@ -398,6 +404,7 @@ public:
     void DocumentSaved(const FString& AbsolutePath);
     bool IsCompletionTriggerCharacter(const FString& Character) const;
     bool RequestCompletion(int32 Line, int32 Character, ECliceCompletionTrigger Trigger, const FString& TriggerCharacter);
+    bool RequestSignatureHelp(int32 Line, int32 Character);
     bool RequestDefinition(int32 Line, int32 Character);
     bool SupportsDocumentLinks() const { return IsReady() && bSupportsDocumentLinks; }
     bool RequestDocumentLinks();
@@ -437,6 +444,7 @@ private:
     void PushDiagnostics(const FJsonObject& Params);
     void DeliverDiagnostics(const FJsonObject& Report, const TCHAR* Field);
     void Completions(const FJsonObject& Response);
+    void SignatureHelp(const FJsonObject& Response);
     void Definitions(const FJsonObject& Response);
     void DocumentLinks(const FJsonObject& Response);
     void SemanticTokens(const FJsonObject& Response);
@@ -468,6 +476,8 @@ private:
     int32 InitializeId = 0;
     int32 ShutdownId = 0;
     int32 CompletionId = 0;
+    int32 SignatureId = 0;
+    bool bSupportsSignatureHelp = false;
     int32 DiagnosticsId = 0;
     int32 SemanticTokensId = 0;
     int32 SemanticTokensVersion = 0;
@@ -570,6 +580,7 @@ bool FCliceClient::FImpl::StartServer()
     Diagnostic->SetBoolField(TEXT("relatedDocumentSupport"), false);
     const TSharedRef<FJsonObject> CompletionItem = MakeShared<FJsonObject>();
     CompletionItem->SetBoolField(TEXT("snippetSupport"), false);
+    CompletionItem->SetBoolField(TEXT("labelDetailsSupport"), true);
     const TSharedRef<FJsonObject> Completion = MakeShared<FJsonObject>();
     Completion->SetObjectField(TEXT("completionItem"), CompletionItem);
     Completion->SetBoolField(TEXT("contextSupport"), true);
@@ -581,6 +592,14 @@ bool FCliceClient::FImpl::StartServer()
     TextDocument->SetObjectField(TEXT("publishDiagnostics"), PublishDiagnostics);
     TextDocument->SetObjectField(TEXT("diagnostic"), Diagnostic);
     TextDocument->SetObjectField(TEXT("completion"), Completion);
+    const auto ParameterInfo = MakeShared<FJsonObject>();
+    ParameterInfo->SetBoolField(TEXT("labelOffsetSupport"), true);
+    const auto SignatureInfo = MakeShared<FJsonObject>();
+    SignatureInfo->SetObjectField(TEXT("parameterInformation"), ParameterInfo);
+    SignatureInfo->SetBoolField(TEXT("activeParameterSupport"), true);
+    const auto Signature = MakeShared<FJsonObject>();
+    Signature->SetObjectField(TEXT("signatureInformation"), SignatureInfo);
+    TextDocument->SetObjectField(TEXT("signatureHelp"), Signature);
     TextDocument->SetObjectField(TEXT("definition"), Definition);
     TextDocument->SetObjectField(TEXT("documentLink"), DocumentLink);
     TextDocument->SetObjectField(TEXT("semanticTokens"), FCliceSemanticTokensLegend::CreateClientCapabilities());
@@ -786,6 +805,8 @@ void FCliceClient::FImpl::ReleaseProcess(bool bTerminate)
     }
     RequestId = 0;
     CompletionId = 0;
+    SignatureId = 0;
+    bSupportsSignatureHelp = false;
     DiagnosticsId = 0;
     SemanticTokensId = 0;
     SemanticTokensVersion = 0;
@@ -833,6 +854,7 @@ void FCliceClient::FImpl::CancelRequest(int32& Id)
 void FCliceClient::FImpl::CancelDocumentRequests()
 {
     CancelRequest(CompletionId);
+    CancelRequest(SignatureId);
     CancelRequest(DiagnosticsId);
     CancelRequest(SemanticTokensId);
     CancelRequest(DefinitionId);
@@ -1073,6 +1095,20 @@ bool FCliceClient::FImpl::RequestCompletion(int32 Line, int32 Character,
     return true;
 }
 
+bool FCliceClient::FImpl::RequestSignatureHelp(int32 Line, int32 Character)
+{
+    if (!IsReady() || !ActiveDocument.bAnnounced || !bSupportsSignatureHelp || Line < 0 || Character < 0)
+        return false;
+    CancelRequest(SignatureId);
+    const auto Params = MakeShared<FJsonObject>();
+    Params->SetObjectField(TEXT("textDocument"), Document());
+    Params->SetObjectField(TEXT("position"), Position(Line, Character));
+    SignatureId = ++RequestId;
+    if (Request(TEXT("textDocument/signatureHelp"), SignatureId, Params)) return true;
+    SignatureId = 0;
+    return false;
+}
+
 bool FCliceClient::FImpl::RequestDefinition(int32 Line, int32 Character)
 {
     if (!IsReady() || !ActiveDocument.bAnnounced || !bSupportsDefinition || Line < 0 || Character < 0)
@@ -1309,6 +1345,11 @@ void FCliceClient::FImpl::Receive(const FJsonObject& Message)
         CompletionId = 0;
         Completions(Message);
     }
+    else if (State == EState::Ready && Id == SignatureId)
+    {
+        SignatureId = 0;
+        SignatureHelp(Message);
+    }
     else if (State == EState::Ready && Id == DiagnosticsId)
     {
         DiagnosticsId = 0;
@@ -1378,6 +1419,7 @@ void FCliceClient::FImpl::Initialized(const FJsonObject& Response)
     bPullDiagnostics = ObjectField(*Capabilities, TEXT("diagnosticProvider")).IsValid();
     bSupportsDefinition = HasProvider(*Capabilities, TEXT("definitionProvider"));
     bSupportsDocumentLinks = HasProvider(*Capabilities, TEXT("documentLinkProvider"));
+    bSupportsSignatureHelp = HasProvider(*Capabilities, TEXT("signatureHelpProvider"));
     if (const TSharedPtr<FJsonObject> Completion = ObjectField(*Capabilities, TEXT("completionProvider")))
     {
         const TArray<TSharedPtr<FJsonValue>>* TriggerCharacters = nullptr;
@@ -1456,6 +1498,41 @@ void FCliceClient::FImpl::DeliverDiagnostics(const FJsonObject& Report, const TC
         }
     }
     Owner.OnDiagnostics.ExecuteIfBound(Results);
+}
+
+void FCliceClient::FImpl::SignatureHelp(const FJsonObject& Response)
+{
+    FCliceSignatureHelp Help;
+    const auto Result = ObjectField(Response, TEXT("result"));
+    int32 Active = 0;
+    const TArray<TSharedPtr<FJsonValue>>* Signatures = nullptr;
+    if (Result && Result->TryGetArrayField(TEXT("signatures"), Signatures) && !Signatures->IsEmpty())
+    {
+        Result->TryGetNumberField(TEXT("activeSignature"), Active);
+        const TSharedPtr<FJsonObject>* Selected = nullptr;
+        const auto& Value = (*Signatures)[Signatures->IsValidIndex(Active) ? Active : 0];
+        if (Value && Value->TryGetObject(Selected) && *Selected &&
+            (*Selected)->TryGetStringField(TEXT("label"), Help.Label))
+        {
+            int32 Arg = 0;
+            if (!(*Selected)->TryGetNumberField(TEXT("activeParameter"), Arg))
+                Result->TryGetNumberField(TEXT("activeParameter"), Arg);
+            const TArray<TSharedPtr<FJsonValue>>* Params = nullptr;
+            const TSharedPtr<FJsonObject>* Param = nullptr;
+            const TArray<TSharedPtr<FJsonValue>>* Range = nullptr;
+            int32 Begin = 0, End = 0;
+            if ((*Selected)->TryGetArrayField(TEXT("parameters"), Params) && Params->IsValidIndex(Arg) &&
+                (*Params)[Arg] && (*Params)[Arg]->TryGetObject(Param) && *Param &&
+                (*Param)->TryGetArrayField(TEXT("label"), Range) && Range->Num() == 2 &&
+                (*Range)[0] && (*Range)[1] && (*Range)[0]->TryGetNumber(Begin) && (*Range)[1]->TryGetNumber(End) &&
+                Begin >= 0 && End > Begin && End <= Help.Label.Len())
+            {
+                Help.Start = Begin;
+                Help.End = End;
+            }
+        }
+    }
+    Owner.OnSignatureHelp.ExecuteIfBound(Help);
 }
 
 void FCliceClient::FImpl::Completions(const FJsonObject& Response)
@@ -1650,4 +1727,8 @@ bool FCliceClient::RequestDefinition(int32 Line, int32 Utf16Character)
     return Impl->RequestDefinition(Line, Utf16Character);
 }
 bool FCliceClient::SupportsDocumentLinks() const { return Impl->SupportsDocumentLinks(); }
+bool FCliceClient::RequestSignatureHelp(int32 Line, int32 Utf16Character)
+{
+    return Impl->RequestSignatureHelp(Line, Utf16Character);
+}
 bool FCliceClient::RequestDocumentLinks() { return Impl->RequestDocumentLinks(); }

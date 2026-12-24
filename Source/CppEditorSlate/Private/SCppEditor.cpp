@@ -10,6 +10,7 @@
 #endif
 #include "CppEditorDocument.h"
 #include "CppEditorHost.h"
+#include "CppCompletionPopup.h"
 #include "CppSyntaxMarshaller.h"
 #include "SCppEditorFilePicker.h"
 #include "SCppEditorViewport.h"
@@ -48,12 +49,11 @@ DEFINE_LOG_CATEGORY_STATIC(LogCppEditorNavigation, Log, All);
 namespace
 {
 constexpr double ChangeDelaySeconds = 0.15;
-constexpr double CompletionDelaySeconds = 0.15;
+// Member access is an explicit boundary. Let it run on the next client
+// tick, while still coalescing letters in a rapidly typed identifier.
+constexpr double IdentifierDelaySeconds = 0.10;
 constexpr float PollPeriodSeconds = 0.05f;
 constexpr int32 NavigationLimit = 128;
-constexpr float CompletionRowHeight = 25.f;
-constexpr float CompletionMaxHeight = 200.f;
-constexpr float CompletionMaxWidth = 480.f;
 constexpr int32 IndentWidth = 4;
 
 DECLARE_DELEGATE_OneParam(FOnCodeTyped, TCHAR);
@@ -64,6 +64,7 @@ class SCppCodeText final : public SMultiLineEditableText
 public:
     FSimpleDelegate OnActivated;
     FSimpleDelegate OnDeactivated;
+    bool bTyping = false;
 
     void OnFocusLost(const FFocusEvent& Event) override
     {
@@ -83,12 +84,14 @@ public:
 
     FReply OnKeyChar(const FGeometry& Geometry, const FCharacterEvent& Event) override
     {
+        if (CppCompletionPopup::AdvanceClosing(*this, Event)) return FReply::Handled();
         const TCHAR Character = Event.GetCharacter();
         if (Character == TEXT('\t') && !Event.IsControlDown() && !Event.IsAltDown())
         {
             // The key-down handler has already processed the editor's Tab command.
             return FReply::Handled();
         }
+        TGuardValue<bool> Typing(bTyping, true);
         const FReply Reply = SMultiLineEditableText::OnKeyChar(Geometry, Event);
         if (Reply.IsEventHandled() && !Event.IsControlDown() && !Event.IsAltDown()
             && (Character >= TEXT(' ') || Character == TEXT('\b')))
@@ -129,6 +132,7 @@ struct FAutomaticCompletion
     FTextLocation Location;
     double Due = 0;
     FString TriggerCharacter;
+    bool bExplicit = false;
 };
 
 FString ReadPath(const FString& Value)
@@ -521,6 +525,12 @@ struct SCppEditor::FState
     TArray<TSharedPtr<FCliceCompletion>> Completions;
     TOptional<FTextLocation> CompletionLocation;
     TOptional<FAutomaticCompletion> AutomaticCompletion;
+    bool bExplicitCompletion = false;
+    int32 PrefixLength = 0;
+    TSharedPtr<SBox> SignatureBox;
+    TOptional<FTextLocation> SignatureCaret;
+    TOptional<double> SignatureDue;
+    bool bHasSignature = false;
     TOptional<FTextLocation> NavigationLocation;
     TOptional<FTextLocation> DeferredDefinition;
     TArray<FNavigationPoint> BackHistory;
@@ -554,6 +564,7 @@ void SCppEditor::BindLanguageService()
     State->Service().OnStatus.BindSP(this, &SCppEditor::OnServerStatus);
     State->Service().OnDiagnostics.BindSP(this, &SCppEditor::OnDiagnostics);
     State->Service().OnCompletions.BindSP(this, &SCppEditor::OnCompletions);
+    State->Service().OnSignatureHelp.BindSP(this, &SCppEditor::OnSignature);
     State->Service().OnSemanticTokens.BindSP(this, &SCppEditor::OnSemanticTokens);
     State->Service().OnDefinitions.BindSP(this, &SCppEditor::OnDefinitions);
     State->Service().OnDocumentLinks.BindSP(this, &SCppEditor::OnDocumentLinks);
@@ -564,6 +575,7 @@ void SCppEditor::UnbindLanguageService()
     State->Service().OnStatus.Unbind();
     State->Service().OnDiagnostics.Unbind();
     State->Service().OnCompletions.Unbind();
+    State->Service().OnSignatureHelp.Unbind();
     State->Service().OnSemanticTokens.Unbind();
     State->Service().OnDefinitions.Unbind();
     State->Service().OnDocumentLinks.Unbind();
@@ -599,6 +611,7 @@ void SCppEditor::ReleaseFragment(bool bDestroying)
     State->NavigationLocation.Reset();
     State->ServerMessage = LOCTEXT("DeferredService", "Focus to start clice");
     ClearCompletions();
+    ClearSignature();
     ClearDiagnostics();
     OnSemanticTokens({});
 }
@@ -837,6 +850,10 @@ TSharedRef<SWidget> SCppEditor::BuildCodeArea()
     Text->OnTyped.BindSP(this, &SCppEditor::OnCharacterTyped);
     Text->OnControlClick.BindSP(this, &SCppEditor::OnCodeControlClick);
     CodeText = Text;
+    auto LayoutInfo = MakeShared<FCppCompletionLayoutV1>();
+    LayoutInfo->Layout = ViewLayout->Get();
+    Text->AddMetadata(LayoutInfo);
+    Text->OnDeactivated.BindSPLambda(this, [this] { ClearCompletions(); ClearSignature(); });
     const auto Viewport = SAssignNew(State->Viewport, SCppEditorViewport)
         .LayoutCapture(ViewLayout)
         .CodeText(Text);
@@ -847,12 +864,11 @@ TSharedRef<SWidget> SCppEditor::BuildCodeArea()
         // A one-line cell cannot fit an overlay inside its own bounds. Let
         // Slate place the very same completion list in the window's popup
         // layer without resizing the cell or taking focus from its text.
-        Text->OnDeactivated.BindSP(this, &SCppEditor::ClearCompletions);
         Input = SAssignNew(State->CompletionAnchor, SMenuAnchor)
             .Method(EPopupMethod::UseCurrentWindow)
             .UseApplicationMenuStack(false)
             .ShowMenuBackground(false)
-            .MenuContent(SAssignNew(State->CompletionBox, SBox).WidthOverride(CompletionMaxWidth)[BuildCompletions()])
+            .MenuContent(SAssignNew(State->CompletionBox, SBox).WidthOverride(CppCompletionPopup::Width)[BuildCompletions()])
             [
                 Viewport
             ];
@@ -871,6 +887,14 @@ TSharedRef<SWidget> SCppEditor::BuildCodeArea()
                 .Offset(TAttribute<FMargin>::CreateSP(this, &SCppEditor::GetCompletionPlacement))
                 [
                     BuildCompletions()
+                ]
+                + SConstraintCanvas::Slot()
+                .Alignment(FVector2D::ZeroVector)
+                .Offset(TAttribute<FMargin>::CreateSP(this, &SCppEditor::GetSignaturePlacement))
+                [
+                    SAssignNew(State->SignatureBox, SBox)
+                    .Visibility_Lambda([this] { return GetSignaturePlacement().Bottom > 0.f
+                        ? EVisibility::HitTestInvisible : EVisibility::Collapsed; })
                 ]
             ];
         CodeOverlay = Overlay;
@@ -905,63 +929,61 @@ TSharedRef<SWidget> SCppEditor::BuildDiagnostics()
 
 TSharedRef<SWidget> SCppEditor::BuildCompletions()
 {
-    return SNew(SBorder)
-        .BorderImage(FCoreStyle::Get().GetBrush("ToolPanel.GroupBorder"))
-        .Padding(2.f)
-        .Visibility(this, &SCppEditor::GetCompletionVisibility)
-        [
-            SAssignNew(CompletionList, SListView<TSharedPtr<FCliceCompletion>>)
-            .ListItemsSource(&State->Completions)
-            .SelectionMode(ESelectionMode::Single)
-            .IsFocusable(false)
-            .OnGenerateRow(this, &SCppEditor::GenerateCompletionRow)
-        ];
+    auto Items = SAssignNew(CompletionList, SListView<TSharedPtr<FCliceCompletion>>)
+        .ListItemsSource(&State->Completions)
+        .SelectionMode(ESelectionMode::Single)
+        .IsFocusable(false)
+        .OnGenerateRow(this, &SCppEditor::GenerateCompletionRow);
+    return SNew(SBox).Visibility(this, &SCppEditor::GetCompletionVisibility)
+    [
+        CppCompletionPopup::List(Items, TAttribute<FText>::CreateLambda([this]
+        {
+            return FText::AsCultureInvariant(FString::Printf(TEXT("%d / %d"), State->SelectedCompletion + 1, State->Completions.Num()));
+        }), TAttribute<FText>::CreateLambda([this]
+        {
+            return State->bExplicitCompletion ? LOCTEXT("AcceptPicked", "Enter or Tab   Insert       Esc   Close")
+                : LOCTEXT("AcceptAuto", "Tab   Insert       Esc   Close");
+        }))
+    ];
 }
 
 FMargin SCppEditor::GetCompletionPlacement() const
 {
-    const TSharedPtr<FSlateTextLayout> Layout = State->ViewLayout->Get();
-    if (!Layout || !State->CompletionLocation.IsSet() || !CodeOverlay || !CodeText)
-    {
-        return FMargin();
-    }
+    if (!CodeOverlay || !CodeText || !State->CompletionLocation.IsSet() || State->Completions.IsEmpty()) return {};
+    return CppCompletionPopup::Place(CodeOverlay->GetCachedGeometry(), *CodeText,
+        State->CompletionLocation.GetValue(), State->PrefixLength, State->Completions.Num());
+}
 
-    const FTextLocation Location = State->CompletionLocation.GetValue();
-    const int32 ViewIndex = Layout->GetLineViewIndexForTextLocation(Location, true);
-    if (!Layout->GetLineViews().IsValidIndex(ViewIndex))
-    {
-        return FMargin();
-    }
-    const FTextLayout::FLineView& Line = Layout->GetLineViews()[ViewIndex];
-    const FGeometry& OverlayGeometry = CodeOverlay->GetCachedGeometry();
-    const FVector2D Bounds = OverlayGeometry.GetLocalSize();
-    const float Scale = Layout->GetScale();
-    if (Scale <= 0.f || Bounds.X <= 0.0 || Bounds.Y <= 0.0)
-    {
-        return FMargin();
-    }
+FMargin SCppEditor::GetSignaturePlacement() const
+{
+    if (!State->bHasSignature || !State->SignatureCaret.IsSet() || !State->Completions.IsEmpty() ||
+        !CodeOverlay || !CodeText || !CodeText->HasKeyboardFocus()) return {};
+    return CppCompletionPopup::Place(CodeOverlay->GetCachedGeometry(), *CodeText, State->SignatureCaret.GetValue(), 0, 0,
+        State->SignatureBox->GetDesiredSize().X);
+}
 
-    const double LineTop = (Line.OffsetY + Layout->GetVerticalDisplayOffset()) / Scale;
-    const double LineBottom = LineTop + Line.Size.Y / Scale;
-    const double ColumnX = Location.GetOffset() > 0
-        ? FVector2D(Layout->GetLocationAt(Location, true)).X / Scale
-        : Layout->GetMargin().Left - Layout->GetScaledScrollOffset().X / Scale;
-    const FGeometry& CodeGeometry = CodeText->GetCachedGeometry();
-    const FVector2D CodeBounds = CodeGeometry.GetLocalSize();
-    if (ColumnX < 0.0 || ColumnX >= CodeBounds.X || LineBottom <= 0.0 || LineTop >= CodeBounds.Y)
-    {
-        return FMargin();
-    }
+void SCppEditor::QueueSignature()
+{
+    if (!State->SignatureBox || !CanRequestCompletion()) return;
+    State->SignatureCaret = CodeText->GetCursorLocation();
+    State->SignatureDue = FPlatformTime::Seconds() + .07;
+}
 
-    // A shaped run can sit below its line's top. Use the line edges for vertical placement.
-    const FVector2D Top = OverlayGeometry.AbsoluteToLocal(CodeGeometry.LocalToAbsolute(FVector2D(ColumnX, LineTop)));
-    const FVector2D Bottom = OverlayGeometry.AbsoluteToLocal(CodeGeometry.LocalToAbsolute(FVector2D(ColumnX, LineBottom)));
-    const float Width = FMath::Min(CompletionMaxWidth, static_cast<float>(Bounds.X));
-    const float Height = FMath::Min3(CompletionMaxHeight, static_cast<float>(Bounds.Y),
-        CompletionRowHeight * State->Completions.Num() + 4.f);
-    const double TopOffset = Bottom.Y + Height <= Bounds.Y ? Bottom.Y : Top.Y - Height;
-    return FMargin(FMath::Clamp<float>(Top.X, 0.f, Bounds.X - Width),
-        FMath::Clamp<float>(TopOffset, 0.f, Bounds.Y - Height), Width, Height);
+void SCppEditor::ClearSignature()
+{
+    State->SignatureDue.Reset();
+    State->SignatureCaret.Reset();
+    State->bHasSignature = false;
+}
+
+void SCppEditor::OnSignature(const FCliceSignatureHelp& Help)
+{
+    // A new position may already be waiting on the debounce timer.
+    if (!State->SignatureBox || !State->SignatureCaret.IsSet() || State->SignatureDue.IsSet() ||
+        !CodeText->HasKeyboardFocus() || !(State->SignatureCaret.GetValue() == CodeText->GetCursorLocation())) return;
+    if (Help.Label.IsEmpty()) { ClearSignature(); return; }
+    State->SignatureBox->SetContent(CppCompletionPopup::Signature(Help.Label, Help.Start, Help.End));
+    State->bHasSignature = true;
 }
 
 bool SCppEditor::OpenFile(const FString& Path)
@@ -1088,6 +1110,7 @@ void SCppEditor::FocusCode()
 void SCppEditor::ShowFilePicker()
 {
     ClearCompletions();
+    ClearSignature();
     OpenCppEditorFilePicker(SharedThis(this), GetWorkspacePath(),
         [WeakEditor = TWeakPtr<SCppEditor>(SharedThis(this))](const FString& Path)
         {
@@ -1254,6 +1277,7 @@ void SCppEditor::GoToDefinition()
 void SCppEditor::ShowDocument(bool bKeepPreviousOpen)
 {
     ClearCompletions();
+    ClearSignature();
     ClearDiagnostics();
     State->PendingChangeTime.Reset();
     State->NavigationLocation.Reset();
@@ -1304,6 +1328,7 @@ void SCppEditor::OnCodeChanged(const FText& Text)
     State->DocumentMessage = FText::GetEmpty();
     State->NavigationLocation.Reset();
     ClearCompletions();
+    if (!CodeText || !StaticCastSharedPtr<SCppCodeText>(CodeText)->bTyping) ClearSignature();
     ClearDiagnostics();
     if (!State->Fragment || State->bActive)
         State->PendingChangeTime = FPlatformTime::Seconds() + ChangeDelaySeconds;
@@ -1311,6 +1336,8 @@ void SCppEditor::OnCodeChanged(const FText& Text)
 
 void SCppEditor::OnCursorMoved(const FTextLocation& Location)
 {
+    if (State->SignatureCaret.IsSet() && !(State->SignatureCaret.GetValue() == Location) &&
+        (!CodeText || !StaticCastSharedPtr<SCppCodeText>(CodeText)->bTyping)) ClearSignature();
     if (State->DeferredDefinition.IsSet() && !(State->DeferredDefinition.GetValue() == Location))
     {
         State->DeferredDefinition.Reset();
@@ -1362,13 +1389,23 @@ EActiveTimerReturnType SCppEditor::TickLanguageServer(double, float)
             {
                 const ECliceCompletionTrigger Trigger = Pending.TriggerCharacter.IsEmpty()
                     ? ECliceCompletionTrigger::Invoked : ECliceCompletionTrigger::TriggerCharacter;
-                RequestCompletion(Trigger, Pending.TriggerCharacter);
+                RequestCompletion(Trigger, Pending.TriggerCharacter, Pending.bExplicit);
             }
+        }
+        if (State->SignatureDue.IsSet() && Now >= State->SignatureDue.GetValue() && State->SignatureCaret.IsSet())
+        {
+            State->SignatureDue.Reset();
+            const auto At = State->SignatureCaret.GetValue();
+            FlushChanges();
+            if (!CodeText->HasKeyboardFocus() || !(CodeText->GetCursorLocation() == At) ||
+                !State->Service().RequestSignatureHelp(At.GetLineIndex() + State->HiddenLines, At.GetOffset()))
+                ClearSignature();
         }
         return EActiveTimerReturnType::Continue;
     }
 
     ClearCompletions();
+    ClearSignature();
     ClearDiagnostics();
     State->NavigationLocation.Reset();
     OnSemanticTokens({});
@@ -1387,6 +1424,7 @@ FReply SCppEditor::OnConnectClicked()
 
     const FString Workspace = GetWorkspacePath();
     ClearCompletions();
+    ClearSignature();
     ClearDiagnostics();
     State->NavigationLocation.Reset();
     OnSemanticTokens({});
@@ -1403,6 +1441,7 @@ FReply SCppEditor::OnConnectClicked()
 FReply SCppEditor::OnDisconnectClicked()
 {
     ClearCompletions();
+    ClearSignature();
     ClearDiagnostics();
     State->NavigationLocation.Reset();
     OnSemanticTokens({});
@@ -1489,7 +1528,7 @@ FReply SCppEditor::OnCodeKeyDown(const FGeometry& Geometry, const FKeyEvent& Eve
         if (State->bActive && !IsReadOnly() && State->Service().IsRunning() && !State->Service().IsReady())
         {
             ClearCompletions();
-            State->AutomaticCompletion = FAutomaticCompletion{CodeText->GetCursorLocation(), 0., {}};
+            State->AutomaticCompletion = FAutomaticCompletion{CodeText->GetCursorLocation(), 0., {}, true};
         }
         else RequestCompletion(ECliceCompletionTrigger::Invoked, FString());
         return FReply::Handled();
@@ -1499,23 +1538,27 @@ FReply SCppEditor::OnCodeKeyDown(const FGeometry& Geometry, const FKeyEvent& Eve
         GoToDefinition();
         return FReply::Handled();
     }
-    if (Key == EKeys::Escape && (State->CompletionLocation.IsSet() || State->AutomaticCompletion.IsSet()))
+    if (Key == EKeys::Escape && (State->CompletionLocation.IsSet() || State->AutomaticCompletion.IsSet() || State->SignatureCaret.IsSet()))
     {
         ClearCompletions();
+        ClearSignature();
         return FReply::Handled();
     }
-    if (GetCompletionVisibility() == EVisibility::Visible)
+    if (!Event.IsShiftDown() && !Event.IsControlDown() && !Event.IsAltDown() && !Event.IsCommandDown() &&
+        GetCompletionVisibility() == EVisibility::Visible)
     {
-        if (Key == EKeys::Up || Key == EKeys::Down)
+        if (Key == EKeys::Up || Key == EKeys::Down || Key == EKeys::PageUp || Key == EKeys::PageDown)
         {
-            State->SelectedCompletion = FMath::Clamp(State->SelectedCompletion + (Key == EKeys::Up ? -1 : 1),
+            State->bExplicitCompletion = true;
+            const int32 Step = Key == EKeys::PageUp || Key == EKeys::PageDown ? CppCompletionPopup::VisibleRows : 1;
+            State->SelectedCompletion = FMath::Clamp(State->SelectedCompletion + (Key == EKeys::Up || Key == EKeys::PageUp ? -Step : Step),
                 0, State->Completions.Num() - 1);
             const TSharedPtr<FCliceCompletion>& Item = State->Completions[State->SelectedCompletion];
             CompletionList->SetSelection(Item, ESelectInfo::Direct);
             CompletionList->RequestScrollIntoView(Item);
             return FReply::Handled();
         }
-        if ((Key == EKeys::Enter || Key == EKeys::Tab) && !Event.IsShiftDown() && !Event.IsControlDown() && !Event.IsAltDown())
+        if ((Key == EKeys::Enter && State->bExplicitCompletion) || Key == EKeys::Tab)
         {
             return ApplyCompletion(State->Completions[State->SelectedCompletion]);
         }
@@ -1714,6 +1757,19 @@ void SCppEditor::OnCharacterTyped(TCHAR Character)
     {
         return;
     }
+    if (Character == '(' || Character == ',' || Character == ')')
+    {
+        // A closing parenthesis may return us to an enclosing call.
+        ClearSignature();
+        QueueSignature();
+        return;
+    }
+    if (State->SignatureCaret.IsSet())
+    {
+        if (Character == ';' || Character == '}') ClearSignature();
+        else if (Character == '\b' || !State->bHasSignature) QueueSignature();
+        else State->SignatureCaret = CodeText->GetCursorLocation();
+    }
     FString TriggerCharacter = FString::Chr(Character);
     if (Character == TEXT('\b'))
     {
@@ -1746,13 +1802,14 @@ void SCppEditor::OnCharacterTyped(TCHAR Character)
             return;
         }
     }
+    const bool bMemberAccess = Character == '.' || Character == '>' || Character == ':';
     State->AutomaticCompletion = FAutomaticCompletion{ CodeText->GetCursorLocation(),
-        FPlatformTime::Seconds() + CompletionDelaySeconds, MoveTemp(TriggerCharacter) };
+        bMemberAccess ? 0. : FPlatformTime::Seconds() + IdentifierDelaySeconds, MoveTemp(TriggerCharacter) };
 }
 
-void SCppEditor::RequestCompletion(ECliceCompletionTrigger Trigger, const FString& TriggerCharacter)
+void SCppEditor::RequestCompletion(ECliceCompletionTrigger Trigger, const FString& TriggerCharacter, bool bExplicit)
 {
-    if (!CanRequestCompletion())
+    if (!CanRequestCompletion() || !CodeText->GetSelectedText().IsEmpty())
     {
         return;
     }
@@ -1762,17 +1819,24 @@ void SCppEditor::RequestCompletion(ECliceCompletionTrigger Trigger, const FStrin
     if (State->Service().RequestCompletion(Location.GetLineIndex() + State->HiddenLines, Location.GetOffset(), Trigger, TriggerCharacter))
     {
         State->CompletionLocation = Location;
+        State->bExplicitCompletion = bExplicit;
+        FString Line;
+        CodeText->GetCurrentTextLine(Line);
+        int32 Start = FMath::Min(Location.GetOffset(), Line.Len());
+        while (Start > 0 && (FChar::IsAlnum(Line[Start-1]) || Line[Start-1] == '_')) --Start;
+        State->PrefixLength = Location.GetOffset() - Start;
     }
 }
 
 void SCppEditor::OnCompletions(const TArray<FCliceCompletion>& Completions)
 {
-    if (!State->CompletionLocation.IsSet() || !CodeText->HasKeyboardFocus()
+    if (!State->CompletionLocation.IsSet() || !CodeText->HasKeyboardFocus() || !CodeText->GetSelectedText().IsEmpty()
         || !(CodeText->GetCursorLocation() == State->CompletionLocation.GetValue()))
     {
         return;
     }
 
+    CompletionList->ClearSelection();
     State->Completions.Reset(Completions.Num());
     for (const FCliceCompletion& Completion : Completions)
     {
@@ -1786,7 +1850,7 @@ void SCppEditor::OnCompletions(const TArray<FCliceCompletion>& Completions)
         CompletionList->RequestScrollIntoView(State->Completions[0]);
         if (State->CompletionAnchor)
         {
-            State->CompletionBox->SetHeightOverride(FMath::Min(CompletionMaxHeight, CompletionRowHeight * State->Completions.Num() + 4.f));
+            State->CompletionBox->SetHeightOverride(CppCompletionPopup::Height(State->Completions.Num()));
             State->CompletionAnchor->SetIsOpen(true, false);
         }
     }
@@ -1817,7 +1881,9 @@ void SCppEditor::ClearCompletions()
 
 FReply SCppEditor::ApplyCompletion(TSharedPtr<FCliceCompletion> Completion)
 {
-    if (IsReadOnly() || !Completion.IsValid() || !State->CompletionLocation.IsSet())
+    if (IsReadOnly() || !Completion.IsValid() || !State->CompletionLocation.IsSet() ||
+        !State->Completions.Contains(Completion) || !(CodeText->GetCursorLocation() == State->CompletionLocation.GetValue()) ||
+        !CodeText->GetSelectedText().IsEmpty())
     {
         return FReply::Handled();
     }
@@ -1852,13 +1918,35 @@ FReply SCppEditor::ApplyCompletion(TSharedPtr<FCliceCompletion> Completion)
         Primary.Start = FTextLocation(Cursor.GetLineIndex(), Offset);
     }
 
+    // Complete the rest of an identifier when editing in its middle. Do not
+    // extend replacements for include paths, operators or arbitrary LSP edits.
+    FStringView CurrentLine;
+    const bool bCall = Primary.Text == Completion->Label + TEXT("()");
+    bool bExistingCall = false;
+    if ((bCall || Primary.Text == Completion->Label) && Primary.End == Cursor &&
+        Primary.Start.GetLineIndex() == Cursor.GetLineIndex() &&
+        FindLine(Source, Cursor.GetLineIndex(), CurrentLine))
+    {
+        int32 Last = Cursor.GetOffset();
+        while (Last < CurrentLine.Len() && (FChar::IsAlnum(CurrentLine[Last]) || CurrentLine[Last] == '_')) ++Last;
+        Primary.End = FTextLocation(Cursor.GetLineIndex(), Last);
+    }
+    if (bCall && FindLine(Source, Primary.End.GetLineIndex(), CurrentLine))
+    {
+        int32 Next = Primary.End.GetOffset();
+        while (Next >= 0 && Next < CurrentLine.Len() && FChar::IsWhitespace(CurrentLine[Next])) ++Next;
+        bExistingCall = Next >= 0 && Next < CurrentLine.Len() && CurrentLine[Next] == '(';
+        if (bExistingCall) Primary.Text.LeftChopInline(2);
+    }
     if (!SetEditOffsets(Source, Primary))
     {
         return Reject();
     }
     const int32 PrimaryBegin = Primary.BeginOffset;
     const int32 PrimaryEnd = Primary.EndOffset;
-    int32 CaretOffset = PrimaryBegin + Primary.Text.Len();
+    const bool bInside = bCall && !bExistingCall && Completion->Parameters.StartsWith(TEXT("(")) &&
+        !Completion->Parameters.StartsWith(TEXT("()")) && !Completion->Parameters.StartsWith(TEXT("(void)"));
+    int32 CaretOffset = PrimaryBegin + Primary.Text.Len() - (bInside ? 1 : 0);
     TArray<FCompletionEdit, TInlineAllocator<4>> Edits;
     Edits.Add(MoveTemp(Primary));
     const int32 GeneratedIncludeLine = Completion->AdditionalEdits.IsEmpty()
@@ -1920,30 +2008,33 @@ FReply SCppEditor::ApplyCompletion(TSharedPtr<FCliceCompletion> Completion)
         }
     }
     ClearCompletions();
-    FString Updated = Edits.Num() > 1 ? Source : FString();
-    const SMultiLineEditableText::FScopedEditableTextTransaction Transaction(CodeText);
-    // Apply against the original ranges from the bottom up, preserving one undo entry.
-    for (int32 Index = Edits.Num() - 1; Index >= 0; --Index)
     {
-        const FCompletionEdit& Edit = Edits[Index];
-        if (Edit.Start == Edit.End)
+        const SMultiLineEditableText::FScopedEditableTextTransaction Transaction(CodeText);
+        // Apply against the original ranges from the bottom up, preserving one undo entry.
+        for (int32 Index = Edits.Num() - 1; Index >= 0; --Index)
         {
-            CodeText->GoTo(State->ToView(Edit.Start));
+            const FCompletionEdit& Edit = Edits[Index];
+            if (Edit.Start == Edit.End) CodeText->GoTo(State->ToView(Edit.Start));
+            else CodeText->SelectText(State->ToView(Edit.Start), State->ToView(Edit.End));
+            CodeText->InsertTextAtCursor(Edit.Text);
         }
-        else
+        if (bInside && Edits.Num() == 1)
         {
-            CodeText->SelectText(State->ToView(Edit.Start), State->ToView(Edit.End));
-        }
-        CodeText->InsertTextAtCursor(Edit.Text);
-        if (Edits.Num() > 1)
-        {
-            Updated.RemoveAt(Edit.BeginOffset, Edit.EndOffset - Edit.BeginOffset, EAllowShrinking::No);
-            Updated.InsertAt(Edit.BeginOffset, Edit.Text);
+            const FCompletionEdit& Edit = Edits[0];
+            CodeText->GoTo(State->ToView(FTextLocation(Edit.Start.GetLineIndex(), Edit.Start.GetOffset() + Edit.Text.Len() - 1)));
         }
     }
+    // The document and LSP edits use LF. Slate's Windows buffer can use
+    // CRLF, and the host receives it only when the transaction closes.
     if (Edits.Num() > 1)
     {
-        CodeText->GoTo(State->ToView(LocationFromOffset(Updated, CaretOffset)));
+        const FString& Current = State->Document.GetText();
+        CodeText->GoTo(State->ToView(LocationFromOffset(Current, FMath::Clamp(CaretOffset, 0, Current.Len()))));
+    }
+    if (bInside)
+    {
+        CppCompletionPopup::RememberCall(*CodeText);
+        QueueSignature();
     }
     return FReply::Handled().SetUserFocus(CodeText.ToSharedRef());
 }
@@ -1970,7 +2061,7 @@ FReply SCppEditor::ToggleProblems()
 
 EVisibility SCppEditor::GetCompletionVisibility() const
 {
-    if (State->Completions.IsEmpty() || !CodeText || !CodeText->HasKeyboardFocus())
+    if (State->Completions.IsEmpty() || !CodeText || !CodeText->HasKeyboardFocus() || !CodeText->GetSelectedText().IsEmpty())
     {
         return EVisibility::Collapsed;
     }
@@ -2024,28 +2115,32 @@ TSharedRef<ITableRow> SCppEditor::GenerateDiagnosticRow(TSharedPtr<FCliceDiagnos
 
 TSharedRef<ITableRow> SCppEditor::GenerateCompletionRow(TSharedPtr<FCliceCompletion> Item, const TSharedRef<STableViewBase>& Owner)
 {
+    FString Kind;
+    FLinearColor Accent(.42f,.77f,1.f);
+    switch (Item->Kind)
+    {
+    case 2: case 3: case 4: Kind = TEXT("FUNC"); break;
+    case 5: case 6: case 10: case 20: case 21:
+        Kind = TEXT("VAR"); Accent = FLinearColor(.43f,.87f,.66f); break;
+    case 7: case 8: case 13: case 22: case 25:
+        Kind = TEXT("TYPE"); Accent = FLinearColor(.86f,.66f,1.f); break;
+    case 17: case 19: Kind = TEXT("FILE"); Accent = FLinearColor(.95f,.76f,.43f); break;
+    case 14: Kind = TEXT("KEY"); break;
+    default: Kind = TEXT("C++"); break;
+    }
+    const FString Description = Item->Description.IsEmpty() ? Item->Detail : Item->Description;
+    FString Tip = Item->Label + Item->Parameters;
+    if (!Item->Description.IsEmpty()) Tip += TEXT("   ") + Item->Description;
+    if (!Item->Detail.IsEmpty()) Tip += TEXT("\n") + Item->Detail;
     return SNew(STableRow<TSharedPtr<FCliceCompletion>>, Owner)
+        .Style(CppCompletionPopup::RowStyle()).Padding(0)
         [
-            SNew(SBox).HeightOverride(CompletionRowHeight)
-            [
-                SNew(SButton).ButtonStyle(&FCoreStyle::Get().GetWidgetStyle<FButtonStyle>("NoBorder"))
-                .ToolTipText(FText::AsCultureInvariant(Item->Detail))
-                .HAlign(HAlign_Left).IsFocusable(false)
-                .OnClicked(this, &SCppEditor::ApplyCompletion, Item)
-                [
-                    SNew(SHorizontalBox)
-                    + SHorizontalBox::Slot().AutoWidth()
-                    [
-                        SNew(STextBlock).Text(FText::AsCultureInvariant(Item->Label))
-                    ]
-                    + SHorizontalBox::Slot().FillWidth(1.f).Padding(12.f, 0.f, 0.f, 0.f)
-                    [
-                        SNew(STextBlock).Text(FText::AsCultureInvariant(Item->Detail))
-                        .ColorAndOpacity(FLinearColor(FColor(0xFFABB2BF)))
-                        .OverflowPolicy(ETextOverflowPolicy::Ellipsis)
-                    ]
-                ]
-            ]
+            SNew(SButton).ButtonStyle(&FCoreStyle::Get().GetWidgetStyle<FButtonStyle>("NoBorder"))
+            .ToolTipText(FText::AsCultureInvariant(Tip)).ContentPadding(0)
+            .ClickMethod(EButtonClickMethod::MouseDown)
+            .HAlign(HAlign_Fill).IsFocusable(false)
+            .OnClicked(this, &SCppEditor::ApplyCompletion, Item)
+            [CppCompletionPopup::Row(Item->Label, Item->Parameters, Description, Kind, Accent)]
         ];
 }
 
