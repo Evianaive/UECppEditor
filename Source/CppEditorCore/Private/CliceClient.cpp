@@ -19,6 +19,9 @@
 #include "Misc/Paths.h"
 #include "Policies/CondensedJsonPrintPolicy.h"
 #include "Serialization/JsonSerializer.h"
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Misc/AutomationTest.h"
+#endif
 
 #include <atomic>
 
@@ -323,6 +326,40 @@ FCliceCompletion ReadCompletion(const FJsonObject& Item, const TSharedPtr<FJsonO
     return Completion;
 }
 
+// Native-event calls go through the public function. Keep clice's ordering
+// except when Tab would call its paired implementation on an object directly.
+void PreferEventEntry(TArray<FCliceCompletion>& Items, const FString& Text, int32 Line, int32 Column)
+{
+    constexpr TCHAR Suffix[] = TEXT("_Implementation");
+    if (Items.Num() < 2 || (Items[0].Kind != 2 && Items[0].Kind != 3) ||
+        !Items[0].Label.EndsWith(Suffix, ESearchCase::CaseSensitive)) return;
+    const FString Entry = Items[0].Label.LeftChop(UE_ARRAY_COUNT(Suffix) - 1);
+    if (Entry.IsEmpty() || Line < 0 || Column < 0) return;
+
+    int32 Start = 0;
+    for (int32 Row = 0; Row < Line; ++Row)
+    {
+        const int32 Break = Text.Find(TEXT("\n"), ESearchCase::CaseSensitive, ESearchDir::FromStart, Start);
+        if (Break == INDEX_NONE) return;
+        Start = Break + 1;
+    }
+    if (Column > Text.Len() - Start) return;
+    const int32 End = Start + Column;
+    int32 At = End;
+    while (At > Start && (FChar::IsAlnum(Text[At - 1]) || Text[At - 1] == TEXT('_'))) --At;
+    if (At != End && !Entry.StartsWith(Text.Mid(At, End - At), ESearchCase::IgnoreCase)) return;
+    while (At > Start && FChar::IsWhitespace(Text[At - 1])) --At;
+    if (!(At > Start && Text[At - 1] == TEXT('.')) &&
+        !(At >= Start + 2 && Text[At - 2] == TEXT('-') && Text[At - 1] == TEXT('>'))) return;
+
+    const int32 EntryIndex = Items.IndexOfByPredicate([&](const FCliceCompletion& Candidate)
+    {
+        return Candidate.Label.Equals(Entry, ESearchCase::CaseSensitive) &&
+            (Candidate.Kind == 2 || Candidate.Kind == 3); // LSP Method or Function
+    });
+    if (EntryIndex != INDEX_NONE) Items.Swap(0, EntryIndex);
+}
+
 class FClicePipeWriter final : public FRunnable
 {
 public:
@@ -476,6 +513,8 @@ private:
     int32 InitializeId = 0;
     int32 ShutdownId = 0;
     int32 CompletionId = 0;
+    int32 CompletionLine = 0;
+    int32 CompletionColumn = 0;
     int32 SignatureId = 0;
     bool bSupportsSignatureHelp = false;
     int32 DiagnosticsId = 0;
@@ -1087,6 +1126,8 @@ bool FCliceClient::FImpl::RequestCompletion(int32 Line, int32 Character,
     Params->SetObjectField(TEXT("position"), Position(Line, Character));
     Params->SetObjectField(TEXT("context"), Context);
     CompletionId = ++RequestId;
+    CompletionLine = Line;
+    CompletionColumn = Character;
     if (!Request(TEXT("textDocument/completion"), CompletionId, Params))
     {
         Fail(TEXT("Could not request completion from clice."));
@@ -1573,6 +1614,7 @@ void FCliceClient::FImpl::Completions(const FJsonObject& Response)
             }
         }
     }
+    PreferEventEntry(Results, ActiveDocument.Text, CompletionLine, CompletionColumn);
     Owner.OnCompletions.ExecuteIfBound(Results);
 }
 
@@ -1732,3 +1774,40 @@ bool FCliceClient::RequestSignatureHelp(int32 Line, int32 Utf16Character)
     return Impl->RequestSignatureHelp(Line, Utf16Character);
 }
 bool FCliceClient::RequestDocumentLinks() { return Impl->RequestDocumentLinks(); }
+
+#if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCppEventCompletionTest, "UECppEditor.Core.EventCompletion",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProgramContext | EAutomationTestFlags::ProductFilter)
+
+bool FCppEventCompletionTest::RunTest(const FString&)
+{
+    const auto Method = [](FString Name)
+    {
+        FCliceCompletion Item;
+        Item.Label = Name;
+        Item.InsertText = Name + TEXT("()");
+        Item.Kind = 2;
+        return Item;
+    };
+    const auto Entry = Method(TEXT("GetAmmo"));
+    const auto Body = Method(TEXT("GetAmmo_Implementation"));
+    const auto Other = Method(TEXT("GetAmount"));
+    auto Check = [&](const FString& Line, const FCliceCompletion& First, const FCliceCompletion& Second,
+        const FCliceCompletion& Expected)
+    {
+        TArray<FCliceCompletion> Items{First, Other, Second};
+        PreferEventEntry(Items, FString(TEXT("// before\r\n")) + Line + TEXT(";"), 1, Line.Len());
+        TestTrue(*Line, Items.Num() == 3 && Items[0].InsertText == Expected.InsertText &&
+            Items[1].Label == Other.Label && Items[2].Label == (Expected.Label == First.Label ? Second.Label : First.Label));
+    };
+    Check(TEXT("return Weapon->GetAm"), Body, Entry, Entry);
+    Check(TEXT("Weapon. GetAmmo"), Body, Entry, Entry);
+    Check(TEXT("this->"), Body, Entry, Entry);
+    Check(TEXT("Weapon->GetAmmo_I"), Body, Entry, Body);
+    Check(TEXT("Super::GetAm"), Body, Entry, Body);
+    Check(TEXT("virtual int GetAm"), Body, Entry, Body);
+    Check(TEXT("Weapon->GetAm"), Body, Method(TEXT("GetArmor")), Body);
+    Check(TEXT("Weapon->GetAm"), Entry, Body, Entry);
+    return !HasAnyErrors();
+}
+#endif
