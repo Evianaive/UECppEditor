@@ -6,6 +6,6 @@ public class CppEditorCore : ModuleRules
     {
         PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
         PublicDependencyModuleNames.Add("Core");
-        PrivateDependencyModuleNames.Add("Json");
+        PrivateDependencyModuleNames.AddRange(new[] { "Json", "Projects" });
     }
 }

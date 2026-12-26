@@ -11,6 +11,14 @@ UE 5.9 的独立 Win64 C++ 编辑器插件。UE Editor 标签页和独立 Slate 
 | `CppEditorEditor` | 在 UE Editor 的 **Window → C++ Editor** 注册标签页。 |
 | `UECppEditorApp` | Win64 `TargetType.Program`，使用同一个 Slate 控件和 StandaloneRenderer。 |
 
+### 仅使用语言服务
+
+独立宿主可随插件携带 [CppLanguageService.h](Source/CppEditorCore/Public/CppLanguageService.h)，只依赖 Core。在游戏线程通过 `IModularFeatures` 查找 `ICppLanguageServiceProvider::FeatureName()`。没有唯一可用的提供者或创建会话失败时，宿主可继续使用本地提示。该接口不要求创建 Slate 编辑器。
+
+用工作区绝对路径调用 `CreateSession`，持续调用 `Tick`。就绪后用 `Request` 提交虚拟文件的绝对路径、完整文本、从零开始的行和 UTF-16 列，以及是否请求补全和参数提示。记下请求后的 `ResultVersion()`，版本变化时分别读取 `Completions()` 和 `Signature()`。新请求替代旧请求。追加编辑与替换范围都针对该版本的原文，宿主负责检查范围并在接受候选时应用。模块注销前要释放会话。
+
+控制台和编辑器共用同一套路径设置。显式传入的路径优先，其次为 `-Clice=`、`UECPPEDITOR_CLICE`，最后查找插件内的 `Binaries/ThirdParty/clice/bin/clice.exe`。
+
 编辑器模块独立于 UE 的 `CodeEditor` 插件。clice 使用自己的工作进程及 Clang 分析缓存，UBT 仍负责解释 `.Build.cs` 和 `.Target.cs`、生成项目构建上下文。两个宿主都可以在 UI 中输入 workspace 和 `clice.exe` 路径。clice 使用所选工程的编译数据库，并将打开文件的未保存文本放在 LSP 文档会话中。 [clice 启动方式](https://docs.clice.io/clice/cli/overview) · [LSP 规范](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/)
 
 ## 安装到 UECling

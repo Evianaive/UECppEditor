@@ -22,7 +22,7 @@
 #include "Input/Events.h"
 #include "Input/Reply.h"
 #include "InputCoreTypes.h"
-#include "Interfaces/IPluginManager.h"
+
 #include "Misc/CommandLine.h"
 #include "Misc/MessageDialog.h"
 #include "Misc/Paths.h"
@@ -675,22 +675,7 @@ void SCppEditor::Construct(const FArguments& InArgs)
     State->Fragment = InArgs._Fragment;
     check(!State->Fragment || State->Host);
     State->Workspace = InArgs._WorkspaceRoot;
-    State->LanguageServer = InArgs._CliceExecutable;
-    if (State->LanguageServer.IsEmpty())
-    {
-        const FString Configured = FPlatformMisc::GetEnvironmentVariable(TEXT("UECPPEDITOR_CLICE"));
-        if (!Configured.IsEmpty() && !FPaths::IsRelative(Configured) && FPaths::FileExists(Configured))
-        {
-            State->LanguageServer = Configured;
-        }
-        else if (Configured.IsEmpty())
-        {
-            const auto Plugin = IPluginManager::Get().FindPlugin(TEXT("UECppEditor"));
-            const FString Root = Plugin ? Plugin->GetBaseDir() : FPaths::ProjectPluginsDir() / TEXT("UECppEditor");
-            const FString Installed = FPaths::ConvertRelativePathToFull(Root / TEXT("Binaries/ThirdParty/clice/bin/clice.exe"));
-            if (FPaths::FileExists(Installed)) State->LanguageServer = Installed;
-        }
-    }
+    State->LanguageServer = FCliceClient::ResolveExecutable(InArgs._CliceExecutable);
     if (!State->Fragment) BindLanguageService();
     else if (!State->LanguageServer.IsEmpty())
     {

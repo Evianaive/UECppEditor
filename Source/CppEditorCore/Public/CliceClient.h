@@ -95,6 +95,7 @@ public:
     FCliceClient(const FCliceClient&) = delete;
     FCliceClient& operator=(const FCliceClient&) = delete;
 
+    static FString ResolveExecutable(const FString& Explicit = {});
     bool Start(const FString& Executable, const FString& WorkspaceRoot);
     void Stop();
     void Tick();
