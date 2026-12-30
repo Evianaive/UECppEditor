@@ -10,6 +10,7 @@ public class CppEditorEditor : ModuleRules
             "Core",
             "CoreUObject",
             "CppEditorSlate",
+            "Settings",
             "Slate",
             "SlateCore",
             "ToolMenus"

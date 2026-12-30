@@ -1,5 +1,6 @@
 #include "CppSyntaxMarshaller.h"
 
+#include "CppHighlightSettings.h"
 #include "CppReflectionSpecifiers.h"
 #include "Containers/Set.h"
 #include "Containers/StringView.h"
@@ -14,40 +15,6 @@
 
 namespace CppSyntax
 {
-enum class ESyntax : uint8
-{
-    Plain,
-    Keyword,
-    Directive,
-    LineComment,
-    BlockComment,
-    Literal,
-    Escape,
-    Number,
-    GlobalVariable,
-    LocalVariable,
-    Parameter,
-    Field,
-    StaticField,
-    GlobalFunction,
-    Method,
-    StaticMethod,
-    Class,
-    Struct,
-    Enum,
-    Enumerator,
-    Typedef,
-    Namespace,
-    TemplateParameter,
-    Macro,
-    MacroParameter,
-    OverloadedOperator,
-    Attribute,
-    Inactive,
-    Reflection,
-    Count
-};
-
 enum class EContext : uint8
 {
     Code,
@@ -65,54 +32,6 @@ struct FToken
 };
 
 using FTokens = TArray<FToken, TInlineAllocator<32>>;
-
-enum EFontEmphasis : uint8
-{
-    Regular = 0,
-    Bold = 1,
-    Italic = 2,
-    BoldItalic = Bold | Italic
-};
-
-struct FSyntaxStyle
-{
-    uint32 Color;
-    uint8 Emphasis = Regular;
-};
-
-// Rider One_Dark.icls: C++ overrides first, editor defaults where the scheme has no C++ entry.
-constexpr FSyntaxStyle StyleSpecs[] {
-    {0xFFABB2BF},              // TEXT
-    {0xFFC678DD},              // OC.CPP_KEYWORD
-    {0xFF78C5DD},              // CPP_DIRECTIVE
-    {0xFF5C6370},              // DEFAULT_LINE_COMMENT
-    {0xFF9F9F9F, Bold},        // DEFAULT_BLOCK_COMMENT
-    {0xFF98C379},              // DEFAULT_STRING
-    {0xFF56B6C2},              // DEFAULT_VALID_STRING_ESCAPE
-    {0xFFD19A66},              // DEFAULT_NUMBER
-    {0xFFFF7B7B, BoldItalic},  // CPP_GLOBAL_VARIABLE_IDENTIFIER
-    {0xFFFF9F9F},              // CPP_LOCAL_VARIABLE_IDENTIFIER
-    {0xFFFF0000},              // CPP_PARAMETER_VARIABLE_IDENTIFIER
-    {0xFFE06C75},              // DEFAULT_INSTANCE_FIELD
-    {0xFFE06C75, Bold},        // CPP_STATIC_FIELD_IDENTIFIER
-    {0xFF61AFEF, BoldItalic},  // CPP_GLOBAL_FUNCTION_IDENTIFIER
-    {0xFF61AFEF},              // OC.METHOD_DECLARATION
-    {0xFF61AFEF, Bold},        // CPP_STATIC_MEMBER_FUNCTION_IDENTIFIER
-    {0xFFE5C07B},              // DEFAULT_CLASS_REFERENCE
-    {0xFFE5C07B, Bold},        // CPP_STRUCT_IDENTIFIER
-    {0xFF96FF95, Italic},      // CPP_ENUM_IDENTIFIER, skew differentiates the shared enum color
-    {0xFF96FF95},              // CPP_ENUM_ENUMERATOR_IDENTIFIER
-    {0xFFE5C07B, Italic},      // CPP_TYPEDEF_IDENTIFIER
-    {0xFFFFFFFF},              // DEFAULT_IDENTIFIER, fallback for namespace and module names
-    {0xFF69F68A, Bold},        // CPP_TEMPLATE_PARAMETER_IDENTIFIER
-    {0xFFA639FF, Bold},        // CPP_PREPROCESSOR_MACRO_IDENTIFIER
-    {0xFFA639FF},              // CPP_PREPROCESSOR_MACRO_PARAMETER_IDENTIFIER
-    {0xFF4F7AFF, Bold},        // CPP_OVERLOADED_OPERATOR_IDENTIFIER
-    {0xFFD19A66},              // DEFAULT_ATTRIBUTE
-    {0xFF5C6370},              // OC.CONDITIONALLY_NOT_COMPILED
-    {0xFF93A9A2, Italic}       // CPP_UE4_REFLECTION_SPECIFIER_IDENTIFIER
-};
-static_assert(UE_ARRAY_COUNT(StyleSpecs) == static_cast<int32>(ESyntax::Count));
 
 // Paint the original monospaced glyph twice for bold emphasis without widening its advance.
 class FCppEmphasizedRun final : public FSlateTextRun
@@ -320,7 +239,8 @@ int32 ReadNumber(FStringView Line, int32 Begin)
 class FCppLexer
 {
 public:
-    void ReadLine(FStringView Line, FTokens& Tokens);
+    void ReadLine(FStringView Line, FTokens& Tokens, bool bAtCaret = false);
+    bool IsCode() const { return Context == EContext::Code; }
 
     bool HasSameState(const FCppLexer& Other) const
     {
@@ -432,7 +352,7 @@ int32 FCppLexer::ReadCodeToken(FStringView Line, int32 Begin, bool& bCanStartDir
     return End;
 }
 
-void FCppLexer::ReadLine(FStringView Line, FTokens& Tokens)
+void FCppLexer::ReadLine(FStringView Line, FTokens& Tokens, bool bAtCaret)
 {
     bool bCanStartDirective = !bContinuedDirective && Context != EContext::RawLiteral && Context != EContext::QuotedLiteral;
     bool bDirective = bContinuedDirective;
@@ -495,6 +415,7 @@ void FCppLexer::ReadLine(FStringView Line, FTokens& Tokens)
         Begin = End;
     }
 
+    if (bAtCaret) return;
     const bool bSpliced = !Line.IsEmpty() && Line[Line.Len() - 1] == TEXT('\\');
     if (!bSpliced && (Context == EContext::QuotedLiteral || Context == EContext::SplicedComment))
     {
@@ -507,6 +428,14 @@ class FCppLexicalCache
 {
 public:
     int32 Update(const FString& Source, const TArray<FTextRange>& Ranges);
+    bool IsCode(int32 Line, FStringView BeforeCaret) const
+    {
+        if (Line < 0 || Line > Lines.Num()) return false;
+        FCppLexer Lexer = Line ? Lines[Line - 1].OutgoingState : FCppLexer();
+        FTokens Scratch;
+        Lexer.ReadLine(BeforeCaret, Scratch, true);
+        return Lexer.IsCode();
+    }
     const TArray<FToken>& GetTokens(int32 LineIndex) const { return Lines[LineIndex].Tokens; }
 
 private:
@@ -899,14 +828,31 @@ void FCppSyntaxMarshaller::RemapSemanticTokens(const FString& SourceString)
     bRemappedSemanticTokens = true;
 }
 
+bool FCppSyntaxMarshaller::IsCode(int32 Line, FStringView BeforeCaret) const
+{
+    return LexicalCache->IsCode(Line, BeforeCaret);
+}
+
 void FCppSyntaxMarshaller::SetText(const FString& SourceString, FTextLayout& TargetTextLayout)
+{
+    BuildStyles(SourceString, TargetTextLayout, false);
+}
+
+void FCppSyntaxMarshaller::RefreshStyles(const FString& Source, FTextLayout& Layout)
+{
+    ClearDirty();
+    BuildStyles(Source, Layout, true);
+}
+
+void FCppSyntaxMarshaller::BuildStyles(const FString& SourceString, FTextLayout& TargetTextLayout, bool bPatch)
 {
     using namespace CppSyntax;
 
     RemapSemanticTokens(SourceString);
     const FTextBlockStyle& DefaultStyle = static_cast<FSlateTextLayout&>(TargetTextLayout).GetDefaultTextStyle();
-    TArray<FTextBlockStyle, TInlineAllocator<UE_ARRAY_COUNT(StyleSpecs)>> Styles;
-    for (const FSyntaxStyle& Spec : StyleSpecs)
+    TArray<FTextBlockStyle, TInlineAllocator<StyleCount>> Styles;
+    const FHighlightSettings& Settings = FHighlightSettings::Get();
+    for (const FSyntaxStyle& Spec : Settings.Styles)
     {
         FTextBlockStyle& Style = Styles.Emplace_GetRef(DefaultStyle);
         Style.SetColorAndOpacity(FLinearColor(FColor(Spec.Color)));
@@ -918,6 +864,17 @@ void FCppSyntaxMarshaller::SetText(const FString& SourceString, FTextLayout& Tar
 
     TArray<FTextRange> LineRanges;
     FTextRange::CalculateLineRangesFromString(SourceString, LineRanges);
+    const auto& Models = TargetTextLayout.GetLineModels();
+    if (bPatch && Models.Num() != LineRanges.Num())
+    {
+        MakeDirty();
+        return;
+    }
+    // Cloning or splitting a Slate run preserves its name. Compare against the actual
+    // runs (including edits made by paste, selection replacement or an IME).
+    TArray<FString, TInlineAllocator<StyleCount>> Names;
+    for (int32 Index = 0; Index < Styles.Num(); ++Index)
+        Names.Add(FString::Printf(TEXT("cpp.%d"), Index));
     LexicalCache->Update(SourceString, LineRanges);
     TArray<FTextRange> ReflectionRanges;
     TArray<FCppReflectionInvocation> Invocations;
@@ -933,11 +890,14 @@ void FCppSyntaxMarshaller::SetText(const FString& SourceString, FTextLayout& Tar
     int32 MacroIndex = 0;
     int32 ArgumentIndex = 0;
     TArray<FTextLayout::FNewLineData> Lines;
-    Lines.Reserve(LineRanges.Num());
+    if (!bPatch) Lines.Reserve(LineRanges.Num());
+    // A large paste or a new block comment can change thousands of runs.
+    // Bound per-run edits, letting Slate do one bulk refresh on the next tick.
+    int32 RunsRemaining = 96;
     for (int32 LineIndex = 0; LineIndex < LineRanges.Num(); ++LineIndex)
     {
         const FTextRange& LineRange = LineRanges[LineIndex];
-        TSharedRef<FString> Line = MakeShared<FString>(SourceString.Mid(LineRange.BeginIndex, LineRange.Len()));
+        const FStringView Text = FStringView(SourceString).Mid(LineRange.BeginIndex, LineRange.Len());
         Tokens.Append(LexicalCache->GetTokens(LineIndex));
 
         Overlay.Reset();
@@ -963,7 +923,7 @@ void FCppSyntaxMarshaller::SetText(const FString& SourceString, FTextLayout& Tar
                 const int32 ExpectedLast = Token.LastLexicalStyle == INDEX_NONE ? PlainStyle : Token.LastLexicalStyle;
                 const bool bChangedContext = FirstLexicalStyle != ExpectedFirst || LastLexicalStyle != ExpectedLast;
                 const bool bMergedIdentifier = Syntax != ESyntax::Inactive && Syntax != ESyntax::OverloadedOperator
-                    && JoinsIdentifier(FStringView(*Line), Token.Character, End);
+                    && JoinsIdentifier(Text, Token.Character, End);
                 if (bChangedContext || bMergedIdentifier)
                 {
                     Token.Length = 0;
@@ -972,7 +932,9 @@ void FCppSyntaxMarshaller::SetText(const FString& SourceString, FTextLayout& Tar
             }
             Token.FirstLexicalStyle = FirstLexicalStyle;
             Token.LastLexicalStyle = LastLexicalStyle;
-            AddToken(Syntax == ESyntax::Inactive ? Inactive : Overlay, Token.Character, End, Syntax);
+            // Keep tracking token positions while hidden so re-enabling is immediate.
+            if (Settings.bSemantic)
+                AddToken(Syntax == ESyntax::Inactive ? Inactive : Overlay, Token.Character, End, Syntax);
         }
         Macros.Reset();
         while (MacroIndex < Invocations.Num() && Invocations[MacroIndex].Name.BeginIndex < LineRange.EndIndex)
@@ -998,6 +960,42 @@ void FCppSyntaxMarshaller::SetText(const FString& SourceString, FTextLayout& Tar
         MaskInactiveMacroArguments(Inactive, ActiveArguments, LineRange, ArgumentIndex);
         ApplyOverlay(Tokens, Inactive);
 
+        if (bPatch)
+        {
+            const auto& Model = Models[LineIndex];
+            if (!Text.Equals(*Model.Text, ESearchCase::CaseSensitive))
+            {
+                MakeDirty();
+                return;
+            }
+            bool bSame = Model.Runs.Num() == Tokens.Num();
+            for (int32 I = 0; bSame && I < Tokens.Num(); ++I)
+            {
+                const FToken& T = Tokens[I];
+                const auto& Run = Model.Runs[I];
+                const FTextRange Range = Run.GetTextRange();
+                bSame = Range.BeginIndex == T.Begin && Range.EndIndex == T.End &&
+                    Run.GetRun()->GetRunInfo().Name == Names[static_cast<int32>(T.Syntax)];
+            }
+            if (bSame || Text.IsEmpty())
+            {
+                Tokens.Reset();
+                continue;
+            }
+            int32 End = 0;
+            for (const FToken& T : Tokens)
+            {
+                if (T.Begin != End || T.End <= End) { MakeDirty(); return; }
+                End = T.End;
+            }
+            RunsRemaining -= Tokens.Num();
+            if (End != Text.Len() || RunsRemaining < 0)
+            {
+                MakeDirty();
+                return;
+            }
+        }
+        const TSharedRef<FString> Line = MakeShared<FString>(Text);
         TArray<TSharedRef<IRun>> Runs;
         if (Tokens.IsEmpty())
         {
@@ -1010,17 +1008,28 @@ void FCppSyntaxMarshaller::SetText(const FString& SourceString, FTextLayout& Tar
             {
                 const int32 StyleIndex = static_cast<int32>(Token.Syntax);
                 const FTextRange Range(Token.Begin, Token.End);
-                if (StyleSpecs[StyleIndex].Emphasis & Bold)
+                if (Settings.Styles[StyleIndex].Emphasis & Bold)
                 {
-                    Runs.Add(MakeShared<FCppEmphasizedRun>(FRunInfo(), Line, Styles[StyleIndex], Range));
+                    Runs.Add(MakeShared<FCppEmphasizedRun>(FRunInfo(Names[StyleIndex]), Line, Styles[StyleIndex], Range));
                 }
                 else
                 {
-                    Runs.Add(FSlateTextRun::Create(FRunInfo(), Line, Styles[StyleIndex], Range));
+                    Runs.Add(FSlateTextRun::Create(FRunInfo(Names[StyleIndex]), Line, Styles[StyleIndex], Range));
                 }
             }
         }
-        Lines.Emplace(MoveTemp(Line), MoveTemp(Runs));
+        if (bPatch)
+        {
+            // The new runs own a separate snapshot until InsertAt moves them into
+            // the existing model. No widget edits, undo entries or host broadcasts.
+            TargetTextLayout.RemoveAt(FTextLocation(LineIndex, 0), Text.Len());
+            for (int32 I = 0; I < Runs.Num(); ++I)
+                TargetTextLayout.InsertAt(FTextLocation(LineIndex, Tokens[I].Begin), Runs[I]);
+        }
+        else
+        {
+            Lines.Emplace(Line, MoveTemp(Runs));
+        }
         Tokens.Reset();
     }
     SemanticTokens.RemoveAll([LineCount = LineRanges.Num()](const FStyledSemanticToken& Token)
@@ -1031,7 +1040,8 @@ void FCppSyntaxMarshaller::SetText(const FString& SourceString, FTextLayout& Tar
     {
         SemanticSource.Reset();
     }
-    TargetTextLayout.AddLines(Lines);
+    if (bPatch) TargetTextLayout.UpdateIfNeeded();
+    else TargetTextLayout.AddLines(Lines);
 }
 
 #if WITH_DEV_AUTOMATION_TESTS

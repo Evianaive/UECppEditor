@@ -3,18 +3,28 @@
 #include "Brushes/SlateColorBrush.h"
 #include "CliceClient.h"
 #if WITH_DEV_AUTOMATION_TESTS && PLATFORM_WINDOWS
+#include "HAL/FileManager.h"
 #include "HAL/PlatformMisc.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/FileHelper.h"
 #include "Widgets/SWindow.h"
 #endif
 #include "CppEditorDocument.h"
+#include "CppEditCommands.h"
+#include "CppEditHistory.h"
 #include "CppEditorHost.h"
 #include "CppCompletionPopup.h"
+#include "CppEditorHighlighting.h"
+#include "CppHighlightSettings.h"
 #include "CppSyntaxMarshaller.h"
 #include "SCppEditorFilePicker.h"
+#include "SCppFindBar.h"
 #include "SCppEditorViewport.h"
 #include "Framework/Application/SlateApplication.h"
+#include "Framework/Commands/GenericCommands.h"
+#include "Framework/Commands/UICommandList.h"
+#include "Framework/MultiBox/MultiBoxBuilder.h"
+#include "Framework/MultiBox/MultiBoxExtender.h"
 #include "Framework/Text/SlateTextLayout.h"
 #include "Framework/Text/TextHitPoint.h"
 #include "Framework/Text/TextLayout.h"
@@ -29,6 +39,7 @@
 #include "Styling/CoreStyle.h"
 #include "Templates/UnrealTemplate.h"
 #include "Widgets/Input/SButton.h"
+#include "Widgets/Input/SComboButton.h"
 #include "Widgets/Input/SMenuAnchor.h"
 #include "Widgets/Input/SEditableTextBox.h"
 #include "Widgets/Layout/SBorder.h"
@@ -48,13 +59,12 @@ DEFINE_LOG_CATEGORY_STATIC(LogCppEditorNavigation, Log, All);
 
 namespace
 {
-constexpr double ChangeDelaySeconds = 0.15;
 // Member access is an explicit boundary. Let it run on the next client
 // tick, while still coalescing letters in a rapidly typed identifier.
 constexpr double IdentifierDelaySeconds = 0.10;
 constexpr float PollPeriodSeconds = 0.05f;
 constexpr int32 NavigationLimit = 128;
-constexpr int32 IndentWidth = 4;
+constexpr int32 IndentWidth = FCppEditCommands::IndentWidth;
 
 DECLARE_DELEGATE_OneParam(FOnCodeTyped, TCHAR);
 DECLARE_DELEGATE_RetVal_TwoParams(FReply, FOnCodeControlClick, const FGeometry&, const FPointerEvent&);
@@ -65,6 +75,100 @@ public:
     FSimpleDelegate OnActivated;
     FSimpleDelegate OnDeactivated;
     bool bTyping = false;
+    FCppEditCommands Commands;
+    TWeakPtr<FSlateTextLayout> EditingLayout;
+    TSharedPtr<FCppEditHistory> History;
+    TSharedPtr<FCppSyntaxMarshaller> Syntax;
+
+    void RefreshHighlighting()
+    {
+        // Run names stay the same when only the palette changes. Ask Slate to
+        // rebuild those runs while preserving its selection and cursor.
+        Syntax->MakeDirty();
+        Refresh();
+    }
+
+    TSharedRef<ITextInputMethodContext> InputMethod() const { return SlateEditableTextLayout.GetTextInputMethodContext(); }
+    bool CanEdit() const { return !IsTextReadOnly() && !InputMethod()->IsComposing(); }
+
+    // Slate broadcasts provisional IME text as well as the commit, with
+    // IsComposing still set on the final notification. Only defer history.
+    TOptional<FString> Composition;
+    FTextSelection CompositionSelection;
+
+    void FlushComposition()
+    {
+        if (!Composition.IsSet()) return;
+        if (History) History->Changed(MoveTemp(Composition.GetValue()), CompositionSelection);
+        Composition.Reset();
+    }
+
+    EActiveTimerReturnType CheckComposition(double, float)
+    {
+        if (InputMethod()->IsComposing()) return EActiveTimerReturnType::Continue;
+        FlushComposition();
+        return EActiveTimerReturnType::Stop;
+    }
+
+    void RecordEdit(FString Text)
+    {
+        if (InputMethod()->IsComposing())
+        {
+            if (!Composition.IsSet())
+                RegisterActiveTimer(0.f, FWidgetActiveTimerDelegate::CreateSP(this, &SCppCodeText::CheckComposition));
+            Composition = MoveTemp(Text);
+            CompositionSelection = GetSelection();
+            return;
+        }
+        FlushComposition();
+        History->Changed(MoveTemp(Text), GetSelection());
+    }
+
+    void BeforeEdit()
+    {
+        if (!History || InputMethod()->IsComposing()) return;
+        FlushComposition();
+        History->Before(GetSelection());
+    }
+
+    FReply OnKeyDown(const FGeometry& Geometry, const FKeyEvent& Event) override
+    {
+        BeforeEdit();
+        return SMultiLineEditableText::OnKeyDown(Geometry, Event);
+    }
+
+    bool CanMoveHistory(bool bRedo) const
+    {
+        return CanEdit() && History && (Composition.IsSet() ? !bRedo : History->CanMove(bRedo));
+    }
+
+    // The default text menu owns cut/copy/paste. Override just its undo
+    // section so keyboard and context menu always see the same history.
+    void BindHistoryMenu()
+    {
+        const auto Actions = MakeShared<FUICommandList>();
+        const auto& Generic = FGenericCommands::Get();
+        Actions->MapAction(Generic.Undo, FExecuteAction::CreateSP(this, &SCppCodeText::MoveHistory, false),
+            FCanExecuteAction::CreateSP(this, &SCppCodeText::CanMoveHistory, false));
+        Actions->MapAction(Generic.Redo, FExecuteAction::CreateSP(this, &SCppCodeText::MoveHistory, true),
+            FCanExecuteAction::CreateSP(this, &SCppCodeText::CanMoveHistory, true));
+        MenuExtender->AddMenuExtension("EditText", EExtensionHook::Before, nullptr,
+            FMenuExtensionDelegate::CreateLambda([Actions](FMenuBuilder& Menu){ Menu.PushCommandList(Actions); }));
+        MenuExtender->AddMenuExtension("EditText", EExtensionHook::After, nullptr,
+            FMenuExtensionDelegate::CreateLambda([](FMenuBuilder& Menu)
+            {
+                Menu.AddMenuEntry(FGenericCommands::Get().Redo);
+                Menu.PopCommandList();
+            }));
+    }
+
+    void MoveHistory(bool bRedo)
+    {
+        if (!CanEdit() || !History) return;
+        FlushComposition();
+        Commands.Reset();
+        if (auto Layout = EditingLayout.Pin()) History->Move(SharedThis(this), *Layout, bRedo);
+    }
 
     void OnFocusLost(const FFocusEvent& Event) override
     {
@@ -92,7 +196,11 @@ public:
             return FReply::Handled();
         }
         TGuardValue<bool> Typing(bTyping, true);
-        const FReply Reply = SMultiLineEditableText::OnKeyChar(Geometry, Event);
+        BeforeEdit();
+        const auto Layout = EditingLayout.Pin();
+        const bool bEdited = Layout && Syntax && !Event.IsAltDown() && !Event.IsControlDown() && !Event.IsCommandDown() &&
+            CanEdit() && Commands.Type(SharedThis(this), Character, *Layout, *Syntax);
+        const FReply Reply = bEdited ? FReply::Handled() : SMultiLineEditableText::OnKeyChar(Geometry, Event);
         if (Reply.IsEventHandled() && !Event.IsControlDown() && !Event.IsAltDown()
             && (Character >= TEXT(' ') || Character == TEXT('\b')))
         {
@@ -517,9 +625,28 @@ struct SCppEditor::FState
 
     FCppEditorDocument Document;
     TMap<FString, FRetainedDocument> RetainedDocuments;
+    TMap<FString, TSharedPtr<FCppEditHistory>> Histories;
+    TArray<FString> RecentKeys;
+    TSharedPtr<FCppEditHistory> HistoryFor(const FString& Path)
+    {
+        if (Path.IsEmpty()) return nullptr;
+        const FString Key = DocumentKey(Path);
+        RecentKeys.Remove(Key);
+        RecentKeys.Add(Key);
+        if (RecentKeys.Num() > 12)
+        {
+            Histories.Remove(RecentKeys[0]);
+            RecentKeys.RemoveAt(0);
+        }
+        auto& History = Histories.FindOrAdd(Key);
+        if (!History) History = MakeShared<FCppEditHistory>();
+        return History;
+    }
     FCliceClient Client;
     TSharedPtr<FCppSyntaxMarshaller> SyntaxMarshaller;
     TSharedPtr<FCppEditorViewportLayout> ViewLayout;
+    TSharedPtr<SBox> FindSlot;
+    TSharedPtr<SCppFindBar> FindBar;
     TSharedPtr<SCppEditorViewport> Viewport;
     TArray<TSharedPtr<FCliceDiagnostic>> Diagnostics;
     TArray<TSharedPtr<FCliceCompletion>> Completions;
@@ -694,6 +821,10 @@ void SCppEditor::Construct(const FArguments& InArgs)
                 State->Host ? SNullWidget::NullWidget : BuildToolbar(InArgs)
             ]
         ]
+        + SVerticalBox::Slot().AutoHeight()
+        [
+            SAssignNew(State->FindSlot, SBox)
+        ]
         + SVerticalBox::Slot().FillHeight(1.f).Padding(6.f, 0.f)
         [
             SAssignNew(CodeArea, SBox)
@@ -804,6 +935,15 @@ TSharedRef<SWidget> SCppEditor::BuildToolbar(const FArguments& InArgs)
                 SNew(SButton).Text(LOCTEXT("Disconnect", "Disconnect"))
                 .OnClicked(this, &SCppEditor::OnDisconnectClicked)
             ]
+            + SHorizontalBox::Slot().AutoWidth().Padding(4.f, 0.f, 0.f, 0.f)
+            [
+                SNew(SComboButton)
+                .ButtonContent()[SNew(STextBlock).Text(LOCTEXT("HighlightSettings", "Highlighting"))]
+                .OnGetMenuContent_Lambda([]
+                {
+                    return SNew(SBox).WidthOverride(460.f).HeightOverride(490.f)[MakeCppHighlightSettingsPanel()];
+                })
+            ]
         ];
 }
 
@@ -814,6 +954,7 @@ TSharedRef<SWidget> SCppEditor::BuildCodeArea()
     const TSharedRef<SScrollBar> VerticalBar = SNew(SScrollBar).Orientation(Orient_Vertical);
     const TSharedRef<FCppSyntaxMarshaller> Marshaller = MakeShared<FCppSyntaxMarshaller>();
     const TSharedRef<FCppEditorViewportLayout> ViewLayout = MakeShared<FCppEditorViewportLayout>();
+    Marshaller->EnableIncrementalUpdates();
     State->SyntaxMarshaller = Marshaller;
     State->ViewLayout = ViewLayout;
 
@@ -834,6 +975,10 @@ TSharedRef<SWidget> SCppEditor::BuildCodeArea()
     if (State->Fragment) Text->OnActivated.BindSP(this, &SCppEditor::ActivateFragment, true);
     Text->OnTyped.BindSP(this, &SCppEditor::OnCharacterTyped);
     Text->OnControlClick.BindSP(this, &SCppEditor::OnCodeControlClick);
+    Text->EditingLayout = ViewLayout->Get();
+    Text->BindHistoryMenu();
+    Text->Syntax = Marshaller;
+    CppSyntax::FHighlightSettings::OnStylesChanged().AddSP(Text, &SCppCodeText::RefreshHighlighting);
     CodeText = Text;
     auto LayoutInfo = MakeShared<FCppCompletionLayoutV1>();
     LayoutInfo->Layout = ViewLayout->Get();
@@ -1221,6 +1366,8 @@ void SCppEditor::ShowHostBuffer(const FString& AbsolutePath, const FString& Draf
 void SCppEditor::ForgetHostBuffer(const FString& AbsolutePath)
 {
     check(State->Host);
+    State->Histories.Remove(DocumentKey(AbsolutePath));
+    State->RecentKeys.Remove(DocumentKey(AbsolutePath));
     State->Service().CloseDocument(AbsolutePath);
     if (HasDocument() && FPaths::IsSamePath(AbsolutePath, State->Document.GetPath()))
     {
@@ -1271,11 +1418,21 @@ void SCppEditor::ShowDocument(bool bKeepPreviousOpen)
     {
         TGuardValue<bool> Guard(State->bUpdatingText, true);
         const bool bHadCodeFocus = CodeText->HasKeyboardFocus();
-        // A new text widget keeps undo entries from one source file out of the next file.
+        // Finish recording the outgoing visible buffer before replacing its input.
+        StaticCastSharedPtr<SCppCodeText>(CodeText)->FlushComposition();
+        if (State->FindBar)
+        {
+            State->FindSlot->SetContent(SNullWidget::NullWidget);
+            State->FindBar.Reset();
+        }
         if (!State->bInitialBuffer) CodeArea->SetContent(BuildCodeArea());
         State->bInitialBuffer = false;
         State->Viewport->SetFirstLine(State->FirstLabel());
-        CodeText->SetText(FText::AsCultureInvariant(State->VisibleText()));
+        const FString Visible = State->VisibleText();
+        CodeText->SetText(FText::AsCultureInvariant(Visible));
+        const auto Input = StaticCastSharedPtr<SCppCodeText>(CodeText);
+        Input->History = State->HistoryFor(State->Document.GetPath());
+        if (Input->History) Input->History->Attach(Visible);
         CodeText->GoTo(FTextLocation());
         if (bHadCodeFocus)
         {
@@ -1300,6 +1457,10 @@ void SCppEditor::OnCodeChanged(const FText& Text)
         return;
     }
 
+    if (const auto Layout = State->ViewLayout->Get())
+    {
+        State->SyntaxMarshaller->RefreshStyles(Text.ToString(), *Layout);
+    }
     if (State->Host)
     {
         State->Host->OnTextChanged.ExecuteIfBound(Text);
@@ -1310,13 +1471,15 @@ void SCppEditor::OnCodeChanged(const FText& Text)
     }
     State->CountLines(Text.ToString());
     State->Document.SetText(State->Prefix + Text.ToString() + State->Suffix);
+    const auto Input = StaticCastSharedPtr<SCppCodeText>(CodeText);
+    if (Input && Input->History) Input->RecordEdit(State->VisibleText());
     State->DocumentMessage = FText::GetEmpty();
     State->NavigationLocation.Reset();
     ClearCompletions();
     if (!CodeText || !StaticCastSharedPtr<SCppCodeText>(CodeText)->bTyping) ClearSignature();
     ClearDiagnostics();
     if (!State->Fragment || State->bActive)
-        State->PendingChangeTime = FPlatformTime::Seconds() + ChangeDelaySeconds;
+        State->PendingChangeTime = FPlatformTime::Seconds() + CppSyntax::FHighlightSettings::Get().SyncDelayMs / 1000.0;
 }
 
 void SCppEditor::OnCursorMoved(const FTextLocation& Location)
@@ -1464,6 +1627,7 @@ FReply SCppEditor::OnReloadClicked()
     FString Error;
     if (Reloaded.Load(State->Document.GetPath(), Error))
     {
+        State->Histories.Remove(DocumentKey(State->Document.GetPath()));
         State->Document = MoveTemp(Reloaded);
         ShowDocument();
     }
@@ -1501,6 +1665,15 @@ FReply SCppEditor::OnCodeKeyDown(const FGeometry& Geometry, const FKeyEvent& Eve
         }
     }
     const FKey Key = Event.GetKey();
+    const auto Input = StaticCastSharedPtr<SCppCodeText>(CodeText);
+    const bool bHistoryKey = !Event.IsCommandDown() &&
+        ((Event.IsControlDown() && !Event.IsAltDown() && (Key == EKeys::Z || Key == EKeys::Y)) ||
+         (Event.IsAltDown() && !Event.IsControlDown() && Key == EKeys::BackSpace));
+    if (bHistoryKey && !IsReadOnly() && Input->History)
+    {
+        Input->MoveHistory(Key == EKeys::Y || Event.IsShiftDown());
+        return FReply::Handled();
+    }
     if (Event.IsControlDown() && Key == EKeys::S)
     {
         // Asset toolkits own Ctrl+S. Do not swallow it or write a virtual .cpp file.
@@ -1518,7 +1691,37 @@ FReply SCppEditor::OnCodeKeyDown(const FGeometry& Geometry, const FKeyEvent& Eve
         else RequestCompletion(ECliceCompletionTrigger::Invoked, FString());
         return FReply::Handled();
     }
-    if (Key == EKeys::F12)
+    if (Event.IsControlDown() && !Event.IsShiftDown() && !Event.IsAltDown() && HasDocument() &&
+        (Key == EKeys::F || Key == EKeys::H || Key == EKeys::G))
+    {
+        if (!State->FindBar)
+        {
+            const auto Layout = State->ViewLayout->Get();
+            if (!Layout) return FReply::Unhandled();
+            State->FindSlot->SetContent(SAssignNew(State->FindBar, SCppFindBar, CodeText.ToSharedRef(), Layout.ToSharedRef()));
+        }
+        ClearCompletions();
+        ClearSignature();
+        return State->FindBar->Open(Key);
+    }
+    if (Key == EKeys::F8 && !Event.IsControlDown() && !Event.IsAltDown() && !State->Diagnostics.IsEmpty())
+    {
+        const auto At = State->ToDocument(CodeText->GetCursorLocation());
+        const bool bPrev = Event.IsShiftDown();
+        TSharedPtr<FCliceDiagnostic> Closest, Wrap;
+        const auto Earlier = [](const auto& A, const auto& B)
+        {
+            return A->Line < B->Line || (A->Line == B->Line && A->Character < B->Character);
+        };
+        for (const auto& D : State->Diagnostics)
+        {
+            if (!Wrap || (bPrev ? Earlier(Wrap, D) : Earlier(D, Wrap))) Wrap = D;
+            const int32 Delta = D->Line == At.GetLineIndex() ? D->Character - At.GetOffset() : D->Line - At.GetLineIndex();
+            if ((bPrev ? Delta < 0 : Delta > 0) && (!Closest || (bPrev ? Earlier(Closest,D) : Earlier(D,Closest)))) Closest = D;
+        }
+        return JumpToDiagnostic(Closest ? Closest : Wrap);
+    }
+    if (Key == EKeys::F12 && !Event.IsShiftDown() && !Event.IsControlDown() && !Event.IsAltDown())
     {
         GoToDefinition();
         return FReply::Handled();
@@ -1529,6 +1732,8 @@ FReply SCppEditor::OnCodeKeyDown(const FGeometry& Geometry, const FKeyEvent& Eve
         ClearSignature();
         return FReply::Handled();
     }
+    if (Key == EKeys::Escape && State->FindBar && State->FindBar->GetVisibility().IsVisible())
+        return State->FindBar->Close();
     if (!Event.IsShiftDown() && !Event.IsControlDown() && !Event.IsAltDown() && !Event.IsCommandDown() &&
         GetCompletionVisibility() == EVisibility::Visible)
     {
@@ -1556,6 +1761,12 @@ FReply SCppEditor::OnCodeKeyDown(const FGeometry& Geometry, const FKeyEvent& Eve
             ChangeIndentation(CodeText, *Layout, Event.IsShiftDown());
         }
         return FReply::Handled();
+    }
+    if (Input->CanEdit())
+    {
+        const auto Layout = State->ViewLayout->Get();
+        if (Layout && Input->Commands.Key(Input.ToSharedRef(), Event, *Layout, *State->SyntaxMarshaller))
+            return FReply::Handled();
     }
     return FReply::Unhandled();
 }
@@ -1726,7 +1937,11 @@ void SCppEditor::OnSemanticTokens(const TArray<FCliceSemanticToken>& Tokens)
         : State->SyntaxMarshaller->SetSemanticTokens(Tokens, State->Document.GetText());
     if (bChanged)
     {
-        // Slate refreshes a dirty marshaller from the active buffer, preserving caret and selection.
+        if (const auto Layout = State->ViewLayout->Get())
+        {
+            State->SyntaxMarshaller->RefreshStyles(CodeText->GetText().ToString(), *Layout);
+            CodeText->Invalidate(EInvalidateWidgetReason::Layout);
+        }
         static_cast<ISlateEditableTextWidget&>(*CodeText).EnsureActiveTick();
     }
 }
@@ -1995,6 +2210,8 @@ FReply SCppEditor::ApplyCompletion(TSharedPtr<FCliceCompletion> Completion)
     ClearCompletions();
     {
         const SMultiLineEditableText::FScopedEditableTextTransaction Transaction(CodeText);
+        const auto Input = StaticCastSharedPtr<SCppCodeText>(CodeText);
+        Input->BeforeEdit();
         // Apply against the original ranges from the bottom up, preserving one undo entry.
         for (int32 Index = Edits.Num() - 1; Index >= 0; --Index)
         {

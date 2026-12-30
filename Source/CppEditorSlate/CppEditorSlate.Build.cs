@@ -7,6 +7,6 @@ public class CppEditorSlate : ModuleRules
         PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
         PublicDependencyModuleNames.AddRange(new[] { "Core", "Slate", "SlateCore" });
         // Copying Slate row brushes references CoreUObject's incremental GC barriers.
-        PrivateDependencyModuleNames.AddRange(new[] { "CoreUObject", "CppEditorCore", "InputCore", "Projects" });
+        PrivateDependencyModuleNames.AddRange(new[] { "AppFramework", "CoreUObject", "CppEditorCore", "InputCore", "Projects" });
     }
 }

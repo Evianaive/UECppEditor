@@ -14,7 +14,11 @@ public:
     FCppSyntaxMarshaller();
     ~FCppSyntaxMarshaller() override;
 
-    bool RequiresLiveUpdate() const override { return true; }
+    // Standalone users keep Slate's default refresh. SCppEditor can patch style changes in place.
+    bool RequiresLiveUpdate() const override { return !bIncremental; }
+    void EnableIncrementalUpdates() { bIncremental = true; }
+    void RefreshStyles(const FString& Source, FTextLayout& Layout);
+    bool IsCode(int32 Line, FStringView BeforeCaret) const;
     void SetText(const FString& SourceString, FTextLayout& TargetTextLayout) override;
     bool SetSemanticTokens(const TArray<FCliceSemanticToken>& Tokens, const FString& Source);
 
@@ -29,6 +33,8 @@ private:
         int32 LastLexicalStyle = INDEX_NONE;
     };
 
+    bool bIncremental = false;
+    void BuildStyles(const FString& Source, FTextLayout& Layout, bool bPatch);
     void RemapSemanticTokens(const FString& SourceString);
 
     TUniquePtr<CppSyntax::FCppLexicalCache> LexicalCache;

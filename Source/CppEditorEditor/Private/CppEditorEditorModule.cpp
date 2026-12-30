@@ -1,5 +1,13 @@
 #include "SCppEditor.h"
 
+#include "CppEditorHighlighting.h"
+#include "ISettingsModule.h"
+#if WITH_DEV_AUTOMATION_TESTS
+#include "ISettingsCategory.h"
+#include "ISettingsContainer.h"
+#include "ISettingsSection.h"
+#include "Misc/AutomationTest.h"
+#endif
 #include "Framework/Commands/UIAction.h"
 #include "Framework/Docking/TabManager.h"
 #include "Misc/CommandLine.h"
@@ -27,6 +35,14 @@ class FCppEditorEditorModule final : public IModuleInterface
 public:
 	void StartupModule() override
 	{
+		// Settings stores a weak widget reference, including before the first visit.
+		HighlightPanel = MakeCppHighlightSettingsPanel();
+		FModuleManager::LoadModuleChecked<ISettingsModule>("Settings").RegisterSettings(
+			"Editor", "Plugins", "UECppEditorHighlighting",
+			LOCTEXT("HighlightingTitle", "C++ Highlighting"),
+			LOCTEXT("HighlightingDescription", "Configure colors and semantic highlighting in C++ Editor views."),
+			HighlightPanel.ToSharedRef());
+
 		FGlobalTabmanager::Get()->RegisterNomadTabSpawner(
 			CppEditorTabId, FOnSpawnTab::CreateRaw(this, &FCppEditorEditorModule::SpawnTab))
 			.SetDisplayName(LOCTEXT("TabTitle", "C++ Editor"))
@@ -38,6 +54,11 @@ public:
 
 	void ShutdownModule() override
 	{
+		if (ISettingsModule* Settings = FModuleManager::GetModulePtr<ISettingsModule>("Settings"))
+		{
+			Settings->UnregisterSettings("Editor", "Plugins", "UECppEditorHighlighting");
+		}
+		HighlightPanel.Reset();
 		UToolMenus::UnRegisterStartupCallback(MenuCallback);
 		UToolMenus::UnregisterOwner(this);
 		FGlobalTabmanager::Get()->UnregisterNomadTabSpawner(CppEditorTabId);
@@ -91,9 +112,24 @@ private:
 			];
 	}
 
+	TSharedPtr<SWidget> HighlightPanel;
 	FDelegateHandle MenuCallback;
 };
 
 IMPLEMENT_MODULE(FCppEditorEditorModule, CppEditorEditor)
+
+#if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCppHighlightSectionTest, "UECppEditor.Editor.HighlightSection",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FCppHighlightSectionTest::RunTest(const FString&)
+{
+	const auto Editor = FModuleManager::LoadModuleChecked<ISettingsModule>("Settings").GetContainer("Editor");
+	const auto Plugins = Editor ? Editor->GetCategory("Plugins") : nullptr;
+	const auto Section = Plugins ? Plugins->GetSection("UECppEditorHighlighting") : nullptr;
+	return TestTrue(TEXT("Editor Preferences > Plugins > C++ Highlighting has a live panel"),
+		Section && Section->GetCustomWidget().IsValid());
+}
+#endif
 
 #undef LOCTEXT_NAMESPACE

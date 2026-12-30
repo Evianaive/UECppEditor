@@ -44,6 +44,15 @@ bool FCppEditorFragmentTest::RunTest(const FString&)
     After.Line = After.EndLine = 3;
     View->OnDiagnostics({Before, Inside, After});
     TestTrue(TEXT("Only visible diagnostics"), View->State->Diagnostics.Num() == 1 && View->State->Diagnostics[0]->Line == 2);
+    FCliceDiagnostic Second = Inside;
+    Inside.Character = 1;
+    Second.Character = 8;
+    View->OnDiagnostics({After, Second, Before, Inside});
+    View->OnCodeKeyDown(FGeometry(), FKeyEvent(EKeys::F8, FModifierKeysState(), 0u, false, 0, 0));
+    TestTrue(TEXT("Next diagnostic uses visible coordinates"), View->CodeText->GetCursorLocation() == FTextLocation(0, 8));
+    const FModifierKeysState Shift(true, false, false, false, false, false, false, false, false);
+    View->OnCodeKeyDown(FGeometry(), FKeyEvent(EKeys::F8, Shift, 0u, false, 0, 0));
+    TestTrue(TEXT("Previous diagnostic ignores hidden context"), View->CodeText->GetCursorLocation() == FTextLocation(0, 1));
     auto Completion = MakeShared<FCliceCompletion>();
     Completion->InsertText = TEXT("Score");
     Completion->Replacement = FCliceRange{2, 7, 2, 10};
@@ -104,6 +113,22 @@ bool FCppEditorFragmentTest::RunTest(const FString&)
         View->OnCodeKeyDown(FGeometry(), FKeyEvent(EKeys::S, Ctrl, 0u, false, 0, 0)).IsEventHandled());
     TestFalse(TEXT("Virtual source has no save action"), View->SaveDocument());
     TestFalse(TEXT("No generated cpp file"), FPaths::FileExists(File));
+
+    // Drive Slate's input method context without a desktop keyboard or language pack.
+    const auto Input = StaticCastSharedPtr<SCppCodeText>(View->CodeText);
+    const auto IME = Input->InputMethod();
+    View->CodeText->SetText(INVTEXT("a"));
+    View->CodeText->GoTo(FTextLocation(0, 1));
+    IME->BeginComposition();
+    IME->SetTextInRange(1, 0, TEXT("n"));
+    IME->SetTextInRange(1, 1, TEXT("ni"));
+    IME->SetTextInRange(1, 2, TEXT("\u4f60"));
+    IME->EndComposition();
+    TestEqual(TEXT("IME commit"), Written, FString(TEXT("a\u4f60")));
+    View->OnCodeKeyDown(FGeometry(), FKeyEvent(EKeys::Z, Ctrl, 0u, false, 0, 0));
+    TestEqual(TEXT("One undo removes the entire composition"), Written, FString(TEXT("a")));
+    View->OnCodeKeyDown(FGeometry(), FKeyEvent(EKeys::Y, Ctrl, 0u, false, 0, 0));
+    TestEqual(TEXT("Redo restores just the committed text"), Written, FString(TEXT("a\u4f60")));
     return !HasAnyErrors();
 }
 
@@ -260,5 +285,221 @@ bool FCppEditorFragmentServerTest::RunTest(const FString&)
         !FPaths::FileExists(Root / TEXT("FragmentA.cpp")) && !FPaths::FileExists(Root / TEXT("FragmentB.cpp")) &&
         FPaths::FileExists(Exe))) return false;
     FAutomationTestFramework::Get().EnqueueLatentCommand(MakeShared<FCppEditorFragmentScenario>(*this, Root, Exe));
+    return true;
+}
+
+// Measure the visible run, not just the LSP reply. The unattached fragment has
+// no painting or automatic widget ticks, so pump it at the editor's poll period.
+class FCppHighlightScenario final : public IAutomationLatentCommand
+{
+public:
+    FCppHighlightScenario(FAutomationTestBase& InTest, const FString& Root, const FString& Exe)
+        : Test(InTest), ShowSemantic(CppSyntax::FHighlightSettings::Get().bSemantic, true)
+    {
+        auto Fragment = MakeShared<FCppEditorFragment>();
+        FString Prelude;
+        const FString Header = Root / TEXT("HighlightPrefix.inc");
+        if (FPaths::FileExists(Header)) FFileHelper::LoadFileToString(Prelude, *Header);
+        Fragment->BuildContext.BindLambda([Prelude](FString& Before, FString& After)
+        {
+            Before = Prelude + TEXT("struct Script {\nint Bonus;\nint Evaluate(int Value) {\n");
+            After = TEXT("\n}\n};\n");
+        });
+        View = SNew(SCppEditor).WorkspaceRoot(Root).CliceExecutable(Exe)
+            .Host(MakeShared<FCppEditorHost>()).Fragment(Fragment);
+        View->ShowHostBuffer(Root / TEXT("Highlight.cpp"), TEXT("return Value;"), TEXT("return Value;"));
+        Field = View->GetTextWidget();
+        Field->UpdateAllAttributes();
+        Layout = Field->GetMetaData<FCppCompletionLayoutV1>()->Layout.Pin();
+        Keyword = Style(*Layout, 0);
+        Plain = Style(*Layout, 7);
+        Parameter = Expected(TEXT("parameter"));
+        Member = Expected(TEXT("field"));
+        Test.TestTrue(TEXT("Distinct lexical and semantic styles"),
+            Keyword != Plain && Parameter != Plain && Member != Parameter && Member != Plain);
+        Start = FPlatformTime::Seconds();
+        static_cast<SWidget&>(*Field).OnFocusReceived(FGeometry(), FFocusEvent(EFocusCause::SetDirectly, 0u));
+    }
+
+    bool Update() override
+    {
+        const double Now = FPlatformTime::Seconds();
+        if (Now < NextPoll) return false;
+        NextPoll = Now + PollPeriodSeconds;
+        View->TickLanguageServerForAutomation();
+        const double Elapsed = (FPlatformTime::Seconds() - Start) * 1000.;
+        const FString Actual = Style(*Layout, 7);
+        if (Elapsed > (Sample ? 20000. : 60000.))
+        {
+            Test.AddError(FString::Printf(TEXT("Highlight timeout at %d, got %s, status %s"),
+                Sample, *Actual, *View->GetServerStatus().ToString()));
+            return true;
+        }
+        if (Sample == EditCount + 2)
+        {
+            // Change the text back after one poll, while the request for Bonus
+            // can still be in flight. A late field result must not color Value.
+            ++Sample;
+            ReplaceName(TEXT("Value"));
+            Start = FPlatformTime::Seconds();
+            return false;
+        }
+        const bool bExpectField = Sample <= EditCount && Sample % 2;
+        if (Actual != (bExpectField ? Member : Parameter))
+        {
+            if (Sample && Actual != Plain)
+            {
+                Test.AddError(TEXT("A stale style reached the new identifier"));
+                return true;
+            }
+            return false;
+        }
+
+        Test.AddInfo(FString::Printf(TEXT("HIGHLIGHT sample=%d ms=%.2f style=%s"), Sample, Elapsed, *Actual));
+        if (++Sample > EditCount + 3) return true;
+        Start = FPlatformTime::Seconds();
+        ReplaceName(Sample % 2 || Sample > EditCount ? TEXT("Bonus") : TEXT("Value"));
+        // Undo a change before another poll, leaving the server text unmodified.
+        if (Sample == EditCount + 1) ReplaceName(TEXT("Value"));
+        Test.TestTrue(TEXT("Keyword stays colored and changed identifier loses its old style synchronously"),
+            Style(*Layout, 0) == Keyword && Style(*Layout, 7) == Plain);
+        return false;
+    }
+private:
+    static constexpr int32 EditCount = 8;
+    void ReplaceName(const TCHAR* Name)
+    {
+        Field->SelectText(FTextLocation(0, 7), FTextLocation(0, 12));
+        Field->InsertTextAtCursor(Name);
+    }
+
+    static FString Style(const FSlateTextLayout& InLayout, int32 Column)
+    {
+        for (const auto& Run : InLayout.GetLineModels()[0].Runs)
+        {
+            const FTextRange Range = Run.GetTextRange();
+            if (Column >= Range.BeginIndex && Column < Range.EndIndex) return Run.GetRun()->GetRunInfo().Name;
+        }
+        return {};
+    }
+
+    FString Expected(const TCHAR* Type) const
+    {
+        auto Reference = FSlateTextLayout::Create(Field.Get(), Layout->GetDefaultTextStyle());
+        FCppSyntaxMarshaller Syntax;
+        FCliceSemanticToken Token;
+        Token.Type = Type;
+        Token.Character = 7;
+        Token.Length = 5;
+        const FString Source = TEXT("return Value;");
+        Syntax.SetSemanticTokens({Token}, Source);
+        Syntax.SetText(Source, *Reference);
+        return Style(*Reference, 7);
+    }
+
+    FAutomationTestBase& Test;
+    TSharedPtr<SCppEditor> View;
+    TSharedPtr<SMultiLineEditableText> Field;
+    TSharedPtr<FSlateTextLayout> Layout;
+    TGuardValue<bool> ShowSemantic;
+    FString Keyword, Plain, Parameter, Member;
+    int32 Sample = 0;
+    double Start = 0, NextPoll = 0;
+};
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCppHighlightTest, "UECppEditor.Slate.Fragment.Highlight",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProgramContext | EAutomationTestFlags::ProductFilter)
+
+bool FCppHighlightTest::RunTest(const FString&)
+{
+    const FString Root = FPlatformMisc::GetEnvironmentVariable(TEXT("UECPPEDITOR_TEST_HIGHLIGHT_WORKSPACE"));
+    const FString Exe = FPlatformMisc::GetEnvironmentVariable(TEXT("UECPPEDITOR_TEST_CLICE"));
+    if (Root.IsEmpty())
+    {
+        AddInfo(TEXT("Set UECPPEDITOR_TEST_HIGHLIGHT_WORKSPACE and UECPPEDITOR_TEST_CLICE to test semantic styles."));
+        return true;
+    }
+    if (!TestTrue(TEXT("Isolated highlighting workspace and clice"), FPaths::FileExists(Root / TEXT("compile_commands.json")) &&
+        !FPaths::FileExists(Root / TEXT("Highlight.cpp")) && FPaths::FileExists(Exe))) return false;
+    FAutomationTestFramework::Get().EnqueueLatentCommand(MakeShared<FCppHighlightScenario>(*this, Root, Exe));
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCppHighlightPreferencesTest, "UECppEditor.Slate.HighlightPreferences",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProgramContext | EAutomationTestFlags::ProductFilter)
+
+bool FCppHighlightPreferencesTest::RunTest(const FString&)
+{
+    using namespace CppSyntax;
+    const FString Root = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir());
+    const FString Ini = Root / TEXT("UECppEditorAutomation") / (FGuid::NewGuid().ToString() + TEXT(".ini"));
+    AddInfo(TEXT("Highlighting settings folder: ") + FPaths::GeneratedConfigDir() / FPlatformProperties::PlatformName());
+    FHighlightSettings Custom;
+    constexpr int32 Keyword = static_cast<int32>(ESyntax::Keyword);
+    Custom.Styles[Keyword] = {0xff112233, BoldItalic};
+    Custom.SyncDelayMs = 125;
+    Custom.bSemantic = false;
+    TestTrue(TEXT("Write preferences"), Custom.Save(Ini));
+    FHighlightSettings Reloaded;
+    Reloaded.Load(Ini);
+    TestTrue(TEXT("Named styles, display and delay survive a reload"),
+        Reloaded.Styles[Keyword].Color == 0xff112233 && Reloaded.Styles[Keyword].Emphasis == BoldItalic &&
+        !Reloaded.bSemantic && Reloaded.SyncDelayMs == 125);
+    TestTrue(TEXT("Save defaults over custom settings"), FHighlightSettings().Save(Ini));
+    Reloaded.Load(Ini);
+    TestTrue(TEXT("No stale overrides after reset"), Reloaded.Styles[Keyword].Color == 0xffc678dd &&
+        Reloaded.Styles[Keyword].Emphasis == Regular && Reloaded.bSemantic && Reloaded.SyncDelayMs == 40);
+    FFileHelper::SaveStringToFile(TEXT("[Highlighting]\nKeyword=QQQQQQ,Bold\nSyncDelayMs=999\n"), *Ini);
+    Reloaded.Load(Ini);
+    TestTrue(TEXT("Bad colors ignored and delay bounded"), Reloaded.Styles[Keyword].Color == 0xffc678dd &&
+        Reloaded.SyncDelayMs == FHighlightSettings::MaxDelayMs);
+    IFileManager::Get().Delete(*Ini);
+
+    // Keep the user's settings file untouched. Exercise the same change signal as the UI.
+    const FHighlightSettings Original = FHighlightSettings::Get();
+    FHighlightSettings::Get() = FHighlightSettings();
+    const TSharedRef<SWidget> Panel = MakeCppHighlightSettingsPanel();
+    Panel->SlatePrepass(1.f);
+    TestTrue(TEXT("Shared preferences panel has content"), Panel->GetDesiredSize().Y > 0.f);
+    int32 Writes = 0;
+    const auto Host = MakeShared<FCppEditorHost>();
+    Host->OnTextChanged.BindLambda([&](const FText&) { ++Writes; });
+    const auto View = SNew(SCppEditor).WorkspaceRoot(Root).Host(Host).Fragment(MakeShared<FCppEditorFragment>());
+    const FString Draft = TEXT("return Value;");
+    View->ShowHostBuffer(Root / TEXT("ColorTest.cpp"), Draft, TEXT("return 0;"));
+    const auto Text = StaticCastSharedRef<SCppCodeText>(View->GetTextWidget().ToSharedRef());
+    Text->UpdateAllAttributes();
+    const auto Layout = Text->EditingLayout.Pin();
+    FCliceSemanticToken Token;
+    Token.Type = TEXT("parameter");
+    Token.Character = 7;
+    Token.Length = 5;
+    Text->Syntax->SetSemanticTokens({Token}, Draft);
+    Text->Refresh();
+    Text->SelectText(FTextLocation(0, 7), FTextLocation(0, 12));
+    const auto Cursor = Text->GetCursorLocation();
+    const auto KeywordRun = Layout->GetLineModels()[0].Runs[0].GetRun();
+    const auto IdentifierStyle = [&]
+    {
+        for (const auto& Run : Layout->GetLineModels()[0].Runs)
+            if (Run.GetTextRange().BeginIndex <= 7 && Run.GetTextRange().EndIndex > 7) return Run.GetRun()->GetRunInfo().Name;
+        return FString();
+    };
+    const FString Parameter = IdentifierStyle();
+    TestEqual(TEXT("Parameter initially visible"), Parameter, FString::Printf(TEXT("cpp.%d"), static_cast<int32>(ESyntax::Parameter)));
+    FHighlightSettings::Get() = Custom;
+    FHighlightSettings::OnStylesChanged().Broadcast();
+    TestTrue(TEXT("Keyword run rebuilt even with the same token category"),
+        Layout->GetLineModels()[0].Runs[0].GetRun() != KeywordRun);
+    TestTrue(TEXT("Semantic color hidden"), IdentifierStyle() != Parameter);
+    FHighlightSettings::Get().bSemantic = true;
+    FHighlightSettings::OnStylesChanged().Broadcast();
+    TestEqual(TEXT("Re-enabling reuses the existing tokens"), IdentifierStyle(), Parameter);
+    TestEqual(TEXT("Unchanged draft"), Text->GetText().ToString(), Draft);
+    TestEqual(TEXT("Selection preserved"), Text->GetSelectedText().ToString(), FString(TEXT("Value")));
+    TestTrue(TEXT("Cursor preserved"), Text->GetCursorLocation() == Cursor);
+    TestEqual(TEXT("No host writes"), Writes, 0);
+    FHighlightSettings::Get() = Original;
+    FHighlightSettings::OnStylesChanged().Broadcast();
     return true;
 }

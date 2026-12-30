@@ -33,6 +33,7 @@ constexpr int32 MaximumHeaderBytes = 8192;
 constexpr int32 MaximumMessageBytes = 32 * 1024 * 1024;
 constexpr double InitializeTimeoutSeconds = 20.0;
 constexpr double ShutdownTimeoutSeconds = 1.5;
+constexpr double DiagnosticDelaySeconds = 0.25;
 
 FString ToFileUri(const FString& Path)
 {
@@ -466,7 +467,7 @@ private:
     void CancelRequest(int32& Id);
     void CancelDocumentRequests();
     void ScheduleAnalysis();
-    void RequestAnalysis();
+    void RequestDueAnalysis();
     bool AnnounceDocument(FDocumentSnapshot& Snapshot);
     void NotifyDocumentClosed(const FDocumentSnapshot& Snapshot);
     bool Send(const TSharedRef<FJsonObject>& Message);
@@ -533,7 +534,8 @@ private:
     bool bWaitingForDatabase = false;
     bool bRestartServer = false;
     double Deadline = 0.0;
-    double AnalyzeAt = 0.0;
+    bool bSemanticTokensPending = false;
+    double DiagnosticsAt = 0.0;
 };
 
 bool FCliceClient::FImpl::Start(const FString& Executable, const FString& WorkspaceRoot)
@@ -798,10 +800,9 @@ void FCliceClient::FImpl::TickServer()
     {
         Fail(TEXT("clice did not respond to initialize."));
     }
-    else if (IsReady() && AnalyzeAt > 0.0 && FPlatformTime::Seconds() >= AnalyzeAt)
+    else if (IsReady())
     {
-        AnalyzeAt = 0.0;
-        RequestAnalysis();
+        RequestDueAnalysis();
     }
 }
 
@@ -853,7 +854,8 @@ void FCliceClient::FImpl::ReleaseProcess(bool bTerminate)
     DefinitionVersion = 0;
     DocumentLinksId = 0;
     DocumentLinksVersion = 0;
-    AnalyzeAt = 0.0;
+    bSemanticTokensPending = false;
+    DiagnosticsAt = 0.0;
     SemanticLegend = {};
     CompletionTriggerCharacters.Reset();
     SyncKind = 0;
@@ -892,6 +894,8 @@ void FCliceClient::FImpl::CancelRequest(int32& Id)
 
 void FCliceClient::FImpl::CancelDocumentRequests()
 {
+    bSemanticTokensPending = false;
+    DiagnosticsAt = 0.0;
     CancelRequest(CompletionId);
     CancelRequest(SignatureId);
     CancelRequest(DiagnosticsId);
@@ -902,31 +906,38 @@ void FCliceClient::FImpl::CancelDocumentRequests()
 
 void FCliceClient::FImpl::ScheduleAnalysis()
 {
-    // Request the current snapshot after a pause in document changes.
-    AnalyzeAt = IsReady() && ActiveDocument.bAnnounced && (bPullDiagnostics || SemanticLegend.IsValid())
-        ? FPlatformTime::Seconds() + 0.25 : 0.0;
+    // Coalesce changes up to the next pump. Interactive requests (such as
+    // completion) can still be queued first. Only diagnostics need a pause.
+    const bool bReady = IsReady() && ActiveDocument.bAnnounced;
+    bSemanticTokensPending = bReady && SemanticLegend.IsValid() && Owner.OnSemanticTokens.IsBound();
+    DiagnosticsAt = bReady && bPullDiagnostics ? FPlatformTime::Seconds() + DiagnosticDelaySeconds : 0.0;
 }
 
-void FCliceClient::FImpl::RequestAnalysis()
+void FCliceClient::FImpl::RequestDueAnalysis()
 {
+    const bool bDiagnosticsDue = DiagnosticsAt > 0.0 && FPlatformTime::Seconds() >= DiagnosticsAt;
+    if (!bSemanticTokensPending && !bDiagnosticsDue) return;
+
     const TSharedRef<FJsonObject> Params = MakeShared<FJsonObject>();
     Params->SetObjectField(TEXT("textDocument"), Document());
-    if (bPullDiagnostics)
+    if (bSemanticTokensPending)
     {
-        DiagnosticsId = ++RequestId;
-        if (!Request(TEXT("textDocument/diagnostic"), DiagnosticsId, Params))
-        {
-            Fail(TEXT("Could not request diagnostics from clice."));
-            return;
-        }
-    }
-    if (SemanticLegend.IsValid())
-    {
+        bSemanticTokensPending = false;
         SemanticTokensVersion = ActiveDocument.Version;
         SemanticTokensId = ++RequestId;
         if (!Request(TEXT("textDocument/semanticTokens/full"), SemanticTokensId, Params))
         {
             Fail(TEXT("Could not request semantic highlighting from clice."));
+            return;
+        }
+    }
+    if (bDiagnosticsDue)
+    {
+        DiagnosticsAt = 0.0;
+        DiagnosticsId = ++RequestId;
+        if (!Request(TEXT("textDocument/diagnostic"), DiagnosticsId, Params))
+        {
+            Fail(TEXT("Could not request diagnostics from clice."));
         }
     }
 }
@@ -945,7 +956,6 @@ void FCliceClient::FImpl::OpenDocument(const FString& AbsolutePath, const FStrin
         return;
     }
     CancelDocumentRequests();
-    AnalyzeAt = 0.0;
     if (bKeepPreviousOpen && !ActiveDocument.Path.IsEmpty())
     {
         const FString PreviousPath = ActiveDocument.Path;
@@ -999,8 +1009,15 @@ bool FCliceClient::FImpl::AnnounceDocument(FDocumentSnapshot& Snapshot)
 
 void FCliceClient::FImpl::ChangeDocument(const FString& Text)
 {
-    if (ActiveDocument.Path.IsEmpty() || ActiveDocument.Text.Equals(Text, ESearchCase::CaseSensitive))
+    if (ActiveDocument.Path.IsEmpty()) return;
+    if (ActiveDocument.Text.Equals(Text, ESearchCase::CaseSensitive))
     {
+        // An edit followed by an undo before the next sync can invalidate the
+        // local coloring without changing the server version. Reuse any in-flight
+        // response, otherwise refresh only the colors for this exact snapshot.
+        if (IsReady() && ActiveDocument.bAnnounced && !SemanticTokensId &&
+            SemanticLegend.IsValid() && Owner.OnSemanticTokens.IsBound())
+            bSemanticTokensPending = true;
         return;
     }
     CancelDocumentRequests();
@@ -1034,7 +1051,6 @@ void FCliceClient::FImpl::ChangeDocument(const FString& Text)
 void FCliceClient::FImpl::CloseDocument()
 {
     CancelDocumentRequests();
-    AnalyzeAt = 0.0;
     NotifyDocumentClosed(ActiveDocument);
     ActiveDocument = {};
     ClearResults();

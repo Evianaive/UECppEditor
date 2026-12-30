@@ -105,13 +105,17 @@ if ($LASTEXITCODE -eq 0) {
 | 操作 | 用法 |
 | --- | --- |
 | 快速打开文件 | `Ctrl+P`，按文件名或工作区相对路径搜索。方向键选择，`Enter` 打开。 |
+| 撤销与重做 | `Ctrl+Z` 撤销，`Ctrl+Y` 或 `Ctrl+Shift+Z` 重做。右键菜单使用同一份记录。切换焦点或在同一编辑器内切换文件后仍可撤销。 |
+| 查找、替换、跳行 | `Ctrl+F` 查找，`Ctrl+H` 逐个或全部替换，`Ctrl+G` 输入当前视图内从 1 开始的行号。查找框中按 `Enter` 或 `F3` 前进，加 `Shift` 后退，`Esc` 返回正文。仅匹配当前视图中的单行文本，忽略大小写。全部替换可一次撤销。 |
+| 行操作 | `Ctrl+/` 切换行注释，`Ctrl+D` 复制行，`Ctrl+Shift+K` 删除行，`Alt+↑/↓` 上下移动。作用于当前行或选中的多行。 |
+| 括号和引号 | 输入左圆括号、方括号、花括号或引号时可自动配对，选中单行内容时可包裹选区。再次输入自动补上的结束符可越过它，空对中按退格可一起删除。 |
 | 跳转定义或头文件 | 光标放在符号或 `#include` 路径上按 `F12`，也可按住 `Ctrl` 单击。 |
 | 导航历史 | `Alt+左方向键` 返回，`Alt+右方向键` 前进。 |
 | 代码补全 | 输入标识符、`.`、`->` 或 `::` 后，候选显示在光标旁。单击或按 `Tab` 接受，`Esc` 关闭。自动弹出时直接按 `Enter` 仍然换行。按过 `Ctrl+Space`、上下方向键或翻页键后，`Enter` 也可以确认。 |
 | 方法调用 | 候选行分开显示名称、形参和返回类型。补全已有调用时保留同一行的实参。插入有参调用时，光标进入括号。输完参数按 `)` 可以越过补全生成的同一行右括号。clice 支持 `signatureHelp` 时会提示当前参数。紧凑 Cell 只在候选行显示签名。 |
 | 头文件补全 | 键入 `#incl` 补全指令名。键入 `#include "` 或 `#include <` 后继续输入路径。clice 按当前编译命令的搜索路径列出目录和头文件。 |
-| 缩进 | 没有可见候选时，`Tab` 插入到下一个四列缩进位置。可以选中多行统一缩进。`Shift+Tab` 减少一级缩进。 |
-| 查看诊断 | 悬停在波浪线或行号旁的标记上查看消息。底部 **Problems** 展开诊断列表，点击一项可以跳到对应位置。 |
+| 缩进 | `Enter` 延续缩进，左花括号后加一级，在 `{}` 中间换行会展开代码块。没有可见候选时，`Tab` 插入到下一个四列缩进位置。可以选中多行统一缩进。`Shift+Tab` 减少一级缩进。 |
+| 查看诊断 | `F8` 跳到当前视图的下一处诊断，`Shift+F8` 跳到上一处。悬停在波浪线或行号旁的标记上查看消息。底部 **Problems** 展开诊断列表，点击一项可以跳到对应位置。 |
 | 保存 | `Ctrl+S` 保存当前文件。关闭编辑器时可一次保存所有修改。 |
 
 ### 接通 clice
@@ -129,6 +133,26 @@ if ($LASTEXITCODE -eq 0) {
 打开文件就会着色关键字、注释、字面量和预处理指令。clice 返回语义信息后，可区分全局变量、局部变量和参数，区分普通成员、静态成员和函数，以及类型别名、枚举项、模板参数、宏参数、重载运算符等类别。`UCLASS`、`UFUNCTION`、`UPROPERTY` 等反射宏中的说明符有独立颜色。clice 分析尚未完成时，编辑区继续显示本地语法高亮。 [clice 的 C++ token 分类](https://docs.clice.io/clice/features/semantic-tokens)
 
 编辑时会复用未改动行的词法结果。跨行注释、原始字符串或预处理续行改变上下文时，会继续扫描受影响的行，直到词法状态恢复一致。未受影响的语义颜色会在后台分析期间保留。
+
+本地语法颜色随输入更新。连接 clice 后，编辑器会合并短时间内的修改，文本同步后就会请求语义颜色。错误诊断单独等待输入暂停。首次打开包含大型头文件的代码时，clice 可能需要先建立预编译头，参数、成员等语义颜色会稍后出现。
+
+#### 调整高亮
+
+在 UE 里打开 **Edit → Editor Preferences → Plugins → C++ Highlighting**。使用 **Window → C++ Editor** 标签页或独立 Slate 程序时，也可点击工具栏的 **Highlighting**。同一进程里的标签页和嵌入式代码片段共用设置。修改样式后，已打开的文本会重新着色，无需重连 clice。
+
+- 点击色块选颜色，确认后生效。29 类文本各自支持 **Bold** 和 **Italic**。例如 **Parameter** 控制函数参数，**Field** 控制成员变量，**Reflection** 控制 UE 反射说明符。**Reset** 恢复当前行，**Restore defaults** 恢复所有选项。
+- **Show semantic highlighting** 控制 clice 语义颜色的显示。关闭时保留本地语法、反射说明符、补全和诊断，后台语义分析仍可运行。
+- **Document sync delay (ms)** 控制输入暂停多久后将修改同步给 clice，可选 0–500 毫秒，默认 40。它影响文档同步，调小可能增加请求次数。设为 0 仍需等待下一次轮询和后台分析。显式补全可立即触发同步。
+
+选项自动写入本地 `Saved/Config/<平台>/UECppEditorHighlighting.ini`。独立程序使用自己的 Saved 目录。关闭编辑器后也可直接编辑这个文件，重启时读取。只需写要覆盖的样式，颜色为六位 sRGB 十六进制值，字形可填 `Regular`、`Bold`、`Italic` 或 `BoldItalic`。
+
+```ini
+[Highlighting]
+Semantic=True
+SyncDelayMs=40
+Parameter=E5C07B,Italic
+Field=61AFEF,Regular
+```
 
 ## Windows 编译数据库
 
@@ -208,11 +232,13 @@ SNew(SCppEditor)
 宿主已有标签、保存、关闭和冲突处理时，传入 `CppEditorHost.h` 的 `TSharedPtr<FCppEditorHost>`，使用 `.Host(Callbacks)`。需要让插件成为可选依赖时，可以像 UECling 的 `FClingTypedScriptEditor::CreateCodeView` 那样通过 `IModularFeatures` 查找 `IHostedCppEditorProvider`，并调用 `CreateEditor(...)`。接口变更须同步调整功能版本和两端头文件。
 
 1. 用弱引用委托绑定 `OnTextChanged`、`HasUnsavedChanges`、`OnSave`、`OnNavigate` 和 `OnKeyDown`。宿主决定哪些文件可以编辑，以及一次保存如何处理多个草稿。
-2. 切换标签时调用 `ShowHostBuffer(绝对路径, 当前文本, 上次保存文本)`。新文件可以先用空的已保存文本。切换后重新取得 `GetTextWidget()`，避免把上一文件的撤销记录用于新文件。
+2. 切换标签时调用 `ShowHostBuffer(绝对路径, 当前文本, 上次保存文本)`。新文件可以先用空的已保存文本。切换后重新取得 `GetTextWidget()`。同一 `SCppEditor` 按文档路径保留最近 12 份撤销历史，每份最多 256 步。重新传入的可见文本发生变化、丢弃文档或销毁编辑器后，相应旧记录失效。
 3. 保存成功后对每个已写入的文件调用 `NotifyHostSaved(绝对路径)`。宿主丢弃或移除文件时用 `ForgetHostBuffer` 关闭语言服务中保留的副本。宿主管理的文档不会从控件中直接写盘。
 4. `OnNavigate` 收到绝对路径和从 0 开始的行、列。宿主切换到对应草稿并定位后返回 true。配置 clice 后可用 F12 跳转，Alt+左、Alt+右在历史位置间移动。未配置 clice 仍可编辑和保存。
 
 5. 宿主通过 `HiddenPrefix` 返回折叠的文件前缀，并实现 `ExpandIncludes`。`OnTextChanged` 传回可见正文，宿主负责拼回前缀。跨文件定位、诊断、语义标记和额外文本编辑都采用原文件的行号。
+
+正文的新增快捷键先交给宿主的 `OnKeyDown`。宿主返回 `Handled` 可沿用自己的绑定和查找界面，返回 `Unhandled` 可使用控件的默认操作。行编辑、撤销、查找与替换均可独立使用，无需启动语言服务。片段编辑只作用于可见正文。
 
 ## 当前验证
 
