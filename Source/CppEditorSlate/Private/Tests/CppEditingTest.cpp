@@ -63,6 +63,26 @@ bool FCppEditingTest::RunTest(const FString&)
     Key(EKeys::Y, Ctrl);
     Check(TEXT("Redo after blur"), TEXT("    if (x) {\n        \n    }"));
 
+    Show(TEXT("\t\tChildSlot"), 0, 11);
+    Type('[');
+    Key(EKeys::Enter, Plain);
+    Check(TEXT("Split a tab-indented Slate slot"), TEXT("\t\tChildSlot[\n\t\t\t\n\t\t]"));
+    TestTrue(TEXT("Slot content caret"), W->GetCursorLocation() == FTextLocation(1,3));
+    Key(EKeys::Tab, Plain);
+    Check(TEXT("Tab stays a tab in a tabbed block"), TEXT("\t\tChildSlot[\n\t\t\t\t\n\t\t]"));
+    Key(EKeys::Z, Ctrl);
+    Key(EKeys::Z, Ctrl);
+    Check(TEXT("One undo per slot operation"), TEXT("\t\tChildSlot[]"));
+    Show(TEXT("    [   ];"), 0, 5);
+    Key(EKeys::Enter, Plain);
+    Check(TEXT("Closing slot stays aligned with suffix intact"), TEXT("    [\n        \n    ];"));
+    Show(TEXT("    SNew()"), 0, 9);
+    Key(EKeys::Enter, Plain);
+    Check(TEXT("Multiline call"), TEXT("    SNew(\n        \n    )"));
+    Show(TEXT("    // ["), 0, 8);
+    Key(EKeys::Enter, Plain);
+    Check(TEXT("No block in a comment"), TEXT("    // [\n    "));
+
     Show(TEXT("Call"),0,4);
     Type('('); Type('['); Type(']'); Type(')');
     Check(TEXT("Owned closers"),TEXT("Call([])"));

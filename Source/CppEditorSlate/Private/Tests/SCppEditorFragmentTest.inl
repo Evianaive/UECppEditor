@@ -129,6 +129,37 @@ bool FCppEditorFragmentTest::RunTest(const FString&)
     TestEqual(TEXT("One undo removes the entire composition"), Written, FString(TEXT("a")));
     View->OnCodeKeyDown(FGeometry(), FKeyEvent(EKeys::Y, Ctrl, 0u, false, 0, 0));
     TestEqual(TEXT("Redo restores just the committed text"), Written, FString(TEXT("a\u4f60")));
+    auto Hints = MakeShared<FCppCompletionHintsV1>();
+    Hints->Entries.Add({TEXT("SNew"), TEXT("(WidgetType, ...)"), TEXT("Widgets/DeclarativeSyntaxSupport.h")});
+    Hints->Entries.Add({TEXT("SButton"), {}, TEXT("Widgets/Input/SButton.h")});
+    View->CodeText->AddMetadata(Hints);
+    const auto CheckHint = [&](FStringView Line, int32 First, const TCHAR* Expected)
+    {
+        TArray<FCliceCompletion> Rows;
+        CollectHostHints(*View->CodeText, *View->State->SyntaxMarshaller, Line, First, Rows);
+        TestTrue(*FString(Line), Expected ? Rows.Num() == 1 &&
+            Rows[0].InsertText.Equals(Expected, ESearchCase::CaseSensitive) : Rows.IsEmpty());
+    };
+    CheckHint(TEXT("SNEW"), 0, TEXT("SNew()"));
+    CheckHint(TEXT("SNew(SBu"), 5, TEXT("SButton"));
+    CheckHint(TEXT("S"), 0, nullptr);
+    CheckHint(TEXT("Value. SNe"), 7, nullptr);
+    CheckHint(TEXT("this->SNe"), 6, nullptr);
+    CheckHint(TEXT("Outer::SNe"), 7, nullptr);
+    CheckHint(TEXT("// SNe"), 3, nullptr);
+    CheckHint(TEXT("\"SNe"), 1, nullptr);
+    CheckHint(TEXT("#define SNe"), 8, nullptr);
+
+    TArray<TSharedPtr<FCliceCompletion>> Setters;
+    for (const TCHAR* Label : {TEXT("AutoWrapText"), TEXT("Text_UObject"), TEXT("Text"), TEXT("Text")})
+        Setters.Add_GetRef(MakeShared<FCliceCompletion>())->Label = Label;
+    const auto Unranked = Setters;
+    PreferExactMember(TEXT("Widget.Te"), 2, Setters);
+    PreferExactMember(TEXT("Some::Text"), 4, Setters);
+    TestTrue(TEXT("Preserve unrelated results"), Setters == Unranked);
+    PreferExactMember(TEXT("Widget.Text"), 4, Setters);
+    TestTrue(TEXT("First exact member moves up, preserving all other rows"),
+        Setters == TArray<TSharedPtr<FCliceCompletion>>{Unranked[2], Unranked[0], Unranked[1], Unranked[3]});
     return !HasAnyErrors();
 }
 

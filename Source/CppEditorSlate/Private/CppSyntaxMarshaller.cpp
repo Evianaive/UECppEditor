@@ -1,6 +1,7 @@
 #include "CppSyntaxMarshaller.h"
 
 #include "CppHighlightSettings.h"
+#include "CppIndentRun.h"
 #include "CppReflectionSpecifiers.h"
 #include "Containers/Set.h"
 #include "Containers/StringView.h"
@@ -960,6 +961,26 @@ void FCppSyntaxMarshaller::BuildStyles(const FString& SourceString, FTextLayout&
         MaskInactiveMacroArguments(Inactive, ActiveArguments, LineRange, ArgumentIndex);
         ApplyOverlay(Tokens, Inactive);
 
+        // The lexer coalesces adjacent plain text. Keep tabbed indentation
+        // separate so an identifier never paints at a font's raw tab advance.
+        int32 IndentEnd = 0;
+        bool bHasTab = false;
+        while (IndentEnd < Text.Len() && (Text[IndentEnd] == ' ' || Text[IndentEnd] == '\t'))
+            bHasTab |= Text[IndentEnd++] == '\t';
+        if (bHasTab)
+        {
+            int32 Skip = 0;
+            while (Skip < Tokens.Num() && Tokens[Skip].End <= IndentEnd) ++Skip;
+            if (Skip) Tokens.RemoveAt(0, Skip, EAllowShrinking::No);
+            if (!Tokens.IsEmpty()) Tokens[0].Begin = IndentEnd;
+            Tokens.Insert(FToken{0, IndentEnd, ESyntax::Plain}, 0);
+        }
+        const auto RunName = [&](const FToken& T) -> const FString&
+        {
+            static const FString TabName(TEXT("cpp.indent"));
+            return bHasTab && T.Begin == 0 ? TabName : Names[static_cast<int32>(T.Syntax)];
+        };
+
         if (bPatch)
         {
             const auto& Model = Models[LineIndex];
@@ -975,7 +996,7 @@ void FCppSyntaxMarshaller::BuildStyles(const FString& SourceString, FTextLayout&
                 const auto& Run = Model.Runs[I];
                 const FTextRange Range = Run.GetTextRange();
                 bSame = Range.BeginIndex == T.Begin && Range.EndIndex == T.End &&
-                    Run.GetRun()->GetRunInfo().Name == Names[static_cast<int32>(T.Syntax)];
+                    Run.GetRun()->GetRunInfo().Name == RunName(T);
             }
             if (bSame || Text.IsEmpty())
             {
@@ -1008,7 +1029,11 @@ void FCppSyntaxMarshaller::BuildStyles(const FString& SourceString, FTextLayout&
             {
                 const int32 StyleIndex = static_cast<int32>(Token.Syntax);
                 const FTextRange Range(Token.Begin, Token.End);
-                if (Settings.Styles[StyleIndex].Emphasis & Bold)
+                if (bHasTab && Token.Begin == 0)
+                {
+                    Runs.Add(MakeShared<CppSourceText::FIndentRun>(FRunInfo(RunName(Token)), Line, Styles[StyleIndex], Range));
+                }
+                else if (Settings.Styles[StyleIndex].Emphasis & Bold)
                 {
                     Runs.Add(MakeShared<FCppEmphasizedRun>(FRunInfo(Names[StyleIndex]), Line, Styles[StyleIndex], Range));
                 }

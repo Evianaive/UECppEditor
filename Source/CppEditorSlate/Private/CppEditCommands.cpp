@@ -117,12 +117,19 @@ bool FCppEditCommands::Key(const TSharedRef<SMultiLineEditableText>& Input, cons
     {
         const FString Before = Line(First).Left(Begin.GetOffset());
         const FString Indent = Before.Left(LeadingSpace(Before));
-        const bool bBlock = Before.TrimEnd().EndsWith(TEXT("{")) && Syntax.IsCode(First, Before);
-        const FString Next = bBlock ? Indent + FString::ChrN(IndentWidth, ' ') : Indent;
-        const bool bSplit = bBlock && Line(First).Mid(Begin.GetOffset()).StartsWith(TEXT("}"));
+        const FStringView Code = FStringView(Before).TrimEnd();
+        const TCHAR Open = Code.IsEmpty() ? 0 : Code[Code.Len()-1];
+        const bool bBlock = (Open == '{' || Open == '[' || Open == '(') && Syntax.IsCode(First, Before);
+        // Match the surrounding indentation, including tab-indented UE method bodies.
+        FString Next = Indent;
+        if (bBlock) Next += Indent.EndsWith(TEXT("\t")) ? FString(TEXT("\t")) : FString::ChrN(IndentWidth, ' ');
+        const FStringView Tail = FStringView(Line(First)).Mid(Begin.GetOffset());
+        const FStringView Right = Tail.TrimStart();
+        const bool bSplit = bBlock && !Right.IsEmpty() && Right[0] == Closing(Open);
         if (Next.IsEmpty()) return false;
         const FTextLocation Caret(First+1, Next.Len());
-        CppTextEdit::Replace(Input, Layout, Begin, End, TEXT("\n") + Next + (bSplit ? TEXT("\n") + Indent : FString()),
+        const FTextLocation Until(End, bSplit ? Tail.Len() - Right.Len() : 0);
+        CppTextEdit::Replace(Input, Layout, Begin, Until, TEXT("\n") + Next + (bSplit ? TEXT("\n") + Indent : FString()),
             FTextSelection(Caret, Caret));
         Reset();
         return true;
