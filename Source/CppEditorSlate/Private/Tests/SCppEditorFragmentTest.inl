@@ -6,6 +6,13 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCppEditorFragmentTest, "UECppEditor.Slate.Frag
 
 bool FCppEditorFragmentTest::RunTest(const FString&)
 {
+    FCppEditorDocument Mixed;
+    Mixed.SetText(TEXT("\r\none\rtwo\nthree\r\r\nfour\r"));
+    TestEqual(TEXT("Normalize mixed line breaks, preserving blank lines"), Mixed.GetText(),
+        FString(TEXT("\none\ntwo\nthree\n\nfour\n")));
+    Mixed.SetText(TEXT("plain\n"));
+    TestEqual(TEXT("LF document stays intact"), Mixed.GetText(), FString(TEXT("plain\n")));
+
     const FString Root = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir());
     const FString File = Root / (FGuid::NewGuid().ToString() + TEXT(".cpp"));
     auto Host = MakeShared<FCppEditorHost>();
@@ -131,16 +138,28 @@ bool FCppEditorFragmentTest::RunTest(const FString&)
     TestEqual(TEXT("Redo restores just the committed text"), Written, FString(TEXT("a\u4f60")));
     auto Hints = MakeShared<FCppCompletionHintsV1>();
     Hints->Entries.Add({TEXT("SNew"), TEXT("(WidgetType, ...)"), TEXT("Widgets/DeclarativeSyntaxSupport.h")});
+    Hints->Entries.Add({TEXT("SAssignNew"), TEXT("(ExposeAs, WidgetType, ...)"), {}});
+    Hints->Entries.Add({TEXT("BuildPanel"), TEXT("(Owner, ChildType, ...)"), {}});
     Hints->Entries.Add({TEXT("SButton"), {}, TEXT("Widgets/Input/SButton.h")});
     View->CodeText->AddMetadata(Hints);
     const auto CheckHint = [&](FStringView Line, int32 First, const TCHAR* Expected)
     {
         TArray<FCliceCompletion> Rows;
-        CollectHostHints(*View->CodeText, *View->State->SyntaxMarshaller, Line, First, Rows);
+        bool bType = false;
+        CollectHostHints(View->State->GetVocabulary(*View->CodeText), *View->CodeText,
+            *View->State->SyntaxMarshaller, Line, First, Rows, bType);
         TestTrue(*FString(Line), Expected ? Rows.Num() == 1 &&
             Rows[0].InsertText.Equals(Expected, ESearchCase::CaseSensitive) : Rows.IsEmpty());
     };
     CheckHint(TEXT("SNEW"), 0, TEXT("SNew()"));
+    CheckHint(TEXT("SNew(SB"), 5, TEXT("SButton"));
+    CheckHint(TEXT("SNew(S"), 5, TEXT("SButton"));
+    CheckHint(TEXT("Other(S"), 6, nullptr);
+    CheckHint(TEXT("SNew(SN"), 5, nullptr);
+    View->ShowHostBuffer(File, TEXT("return SNe"), TEXT("return SNe"));
+    TestFalse(TEXT("Legacy data is imported without attaching it to a replacement input"),
+        View->CodeText->GetMetaData<FCppCompletionHintsV1>().IsValid());
+    CheckHint(TEXT("return SNe"), 7, TEXT("SNew()"));
     CheckHint(TEXT("SNew(SBu"), 5, TEXT("SButton"));
     CheckHint(TEXT("S"), 0, nullptr);
     CheckHint(TEXT("Value. SNe"), 7, nullptr);
@@ -150,16 +169,49 @@ bool FCppEditorFragmentTest::RunTest(const FString&)
     CheckHint(TEXT("\"SNe"), 1, nullptr);
     CheckHint(TEXT("#define SNe"), 8, nullptr);
 
-    TArray<TSharedPtr<FCliceCompletion>> Setters;
-    for (const TCHAR* Label : {TEXT("AutoWrapText"), TEXT("Text_UObject"), TEXT("Text"), TEXT("Text")})
-        Setters.Add_GetRef(MakeShared<FCliceCompletion>())->Label = Label;
-    const auto Unranked = Setters;
-    PreferExactMember(TEXT("Widget.Te"), 2, Setters);
-    PreferExactMember(TEXT("Some::Text"), 4, Setters);
-    TestTrue(TEXT("Preserve unrelated results"), Setters == Unranked);
-    PreferExactMember(TEXT("Widget.Text"), 4, Setters);
-    TestTrue(TEXT("First exact member moves up, preserving all other rows"),
-        Setters == TArray<TSharedPtr<FCliceCompletion>>{Unranked[2], Unranked[0], Unranked[1], Unranked[3]});
+    CheckHint(TEXT("SNew("), 5, TEXT("SButton"));
+    CheckHint(TEXT("SAssignNew(Get(A,B), SB"), 21, TEXT("SButton"));
+    CheckHint(TEXT("SAssignNew(SB"), 11, nullptr);
+    CheckHint(TEXT("BuildPanel(Get(A,B), SB"), 21, TEXT("SButton"));
+    CheckHint(TEXT("BuildPanel(SB"), 11, nullptr);
+    CheckHint(TEXT("FooSNew(S"), 8, nullptr);
+    CheckHint(TEXT("Obj.SNew(S"), 9, nullptr);
+
+    using EKind = FCppCompletionEntry::EKind;
+    IHostedCppEditor& PublicEditor = *View;
+    TArray<FCppCompletionEntry> Entries{
+        {TEXT("MakePanel"), EKind::Macro, TEXT("(Owner, Child)"), TEXT("Panel.h"), 1},
+        {TEXT("NotASlot"), EKind::Function, TEXT("(ChildType)"), {}},
+        {TEXT("CustomPanel"), EKind::Type, {}, TEXT("Custom.h")},
+        {TEXT("CustomPanel"), EKind::Type, {}, TEXT("Custom.h")},
+        {TEXT("OwnerName"), EKind::Identifier, {}, {}}
+    };
+    TestTrue(TEXT("Vocabulary API on hosted editor"), PublicEditor.SetCompletionVocabulary(Entries));
+    Entries.Reset();
+    CheckHint(TEXT("SNe"), 0, nullptr);
+    CheckHint(TEXT("Ma"), 0, TEXT("MakePanel()"));
+    CheckHint(TEXT("No"), 0, TEXT("NotASlot()"));
+    CheckHint(TEXT("Ow"), 0, TEXT("OwnerName"));
+    CheckHint(TEXT("MakePanel(C"), 10, nullptr);
+    CheckHint(TEXT("MakePanel(Owner, C"), 17, TEXT("CustomPanel"));
+    CheckHint(TEXT("NotASlot(C"), 9, nullptr);
+    View->ShowHostBuffer(File, TEXT("changed"), TEXT("changed"));
+    CheckHint(TEXT("MakePanel(Owner, C"), 17, TEXT("CustomPanel"));
+    auto Other = SNew(SCppEditor).WorkspaceRoot(Root).Host(MakeShared<FCppEditorHost>());
+    TestTrue(TEXT("No vocabulary leaks between editors"), Other->State->GetVocabulary(*Other->CodeText).IsEmpty());
+    Entries.Add({TEXT("AnotherName"), EKind::Identifier, {}, {}});
+    Entries.Add({TEXT("AnotherName"), EKind::Identifier, {}, {}});
+    Entries.Add({TEXT("ANOTHERNAME"), EKind::Identifier, {}, {}});
+    TestTrue(TEXT("Independent file vocabulary"), Other->SetCompletionVocabulary(Entries));
+    TestEqual(TEXT("Duplicates collapse, case variants survive"), Other->State->GetVocabulary(*Other->CodeText).Num(), 2);
+    View->State->HostHints.AddDefaulted();
+    View->State->CompletionLocation = FTextLocation();
+    TestTrue(TEXT("Clearing is supported"), PublicEditor.SetCompletionVocabulary({}));
+    TestTrue(TEXT("Removing a vocabulary invalidates outstanding rows"),
+        View->State->HostHints.IsEmpty() && !View->State->CompletionLocation.IsSet());
+    CheckHint(TEXT("Cus"), 0, nullptr);
+    CheckHint(TEXT("SNe"), 0, nullptr);
+    TestEqual(TEXT("Clearing a fragment leaves the other file alone"), Other->State->GetVocabulary(*Other->CodeText).Num(), 2);
     return !HasAnyErrors();
 }
 

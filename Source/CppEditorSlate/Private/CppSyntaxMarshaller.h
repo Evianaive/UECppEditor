@@ -35,7 +35,9 @@ private:
 
     bool bIncremental = false;
     void BuildStyles(const FString& Source, FTextLayout& Layout, bool bPatch);
-    void RemapSemanticTokens(const FString& SourceString);
+    // True if a directive change invalidated highlighting outside the edit.
+    bool RemapSemanticTokens(const FString& SourceString);
+    bool bHadReflection = false;
 
     TUniquePtr<CppSyntax::FCppLexicalCache> LexicalCache;
     TArray<FStyledSemanticToken> SemanticTokens;

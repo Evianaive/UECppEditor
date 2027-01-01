@@ -17,8 +17,19 @@ namespace
 
 	void NormalizeLineEndings(FString& Text)
 	{
-		Text.ReplaceInline(TEXT("\r\n"), TEXT("\n"), ESearchCase::CaseSensitive);
-		Text.ReplaceInline(TEXT("\r"), TEXT("\n"), ESearchCase::CaseSensitive);
+		// Slate may return CRLF on each keystroke. Compact the existing
+		// buffer instead of rebuilding the document one line at a time.
+		const TCHAR* First = FCString::Strchr(*Text, '\r');
+		if (!First) return;
+		const int32 Length = Text.Len();
+		int32 Write = int32(First - *Text);
+		for (int32 Read = Write; Read < Length; ++Read)
+		{
+			const TCHAR C = Text[Read];
+			if (C == '\r' && Read + 1 < Length && Text[Read + 1] == '\n') continue;
+			Text[Write++] = C == '\r' ? '\n' : C;
+		}
+		Text.LeftInline(Write, EAllowShrinking::No);
 	}
 
 	const TCHAR* DetectLineEnding(const FString& Text)

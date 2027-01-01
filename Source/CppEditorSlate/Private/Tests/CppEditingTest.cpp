@@ -212,6 +212,16 @@ bool FCppEditingTest::RunTest(const FString&)
     TestTrue(TEXT("Changed lexical state propagates"),Compare());
     Key(EKeys::Z,Ctrl);
     TestTrue(TEXT("Undo restores downstream highlighting"),Compare());
+    Show(TEXT("int A;\nint B;\nint C;\n*/\nreturn;"), 1, 0);
+    Type('/'); Type('*');
+    TestTrue(TEXT("Incremental patch covers all changed lexer states"), Compare());
+    Key(EKeys::Z, Ctrl);
+    TestTrue(TEXT("Undo updates the same multiline span"), Compare());
+    Show(TEXT("int A;\nUPROPERTY(\nEditAnywhere)\nint B;"), 1, 1);
+    Type('X');
+    TestTrue(TEXT("Removing a reflection macro clears its downstream styles"), Compare());
+    Key(EKeys::Z, Ctrl);
+    TestTrue(TEXT("Restoring the reflection macro restyles its arguments"), Compare());
     return !HasAnyErrors();
 }
 #endif

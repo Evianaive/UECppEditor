@@ -14,6 +14,7 @@
 #include "CppEditHistory.h"
 #include "CppEditorHost.h"
 #include "CppCompletionPopup.h"
+#include "CppCompletionRanking.h"
 #include "CppEditorHighlighting.h"
 #include "CppHighlightSettings.h"
 #include "CppSyntaxMarshaller.h"
@@ -65,49 +66,77 @@ constexpr double IdentifierDelaySeconds = 0.10;
 constexpr float PollPeriodSeconds = 0.05f;
 constexpr int32 NavigationLimit = 128;
 constexpr int32 IndentWidth = FCppEditCommands::IndentWidth;
-constexpr int32 HostMacroKind = -1; // Local display tag, outside LSP CompletionItemKind.
 
-// A host can supply public names which only enter the language server's
-// index *after* accepting a completion has added the header to the draft.
-void CollectHostHints(const SMultiLineEditableText& Input, const FCppSyntaxMarshaller& Syntax,
-    FStringView Before, int32 Start, TArray<FCliceCompletion>& Out)
+// UE's default string key comparison folds case. C++ identifiers and
+// parameter types can differ only by case and must remain distinct.
+struct FCompletionSpelling
 {
-    const auto Hints = Input.GetMetaData<FCppCompletionHintsV1>();
-    if (!Hints || Start < 0 || Start + 2 > Before.Len()) return;
+    FStringView Name, Parameters;
+    FCppCompletionEntry::EKind Kind;
+
+    bool operator==(const FCompletionSpelling& Other) const
+    {
+        return Kind == Other.Kind && Name.Equals(Other.Name, ESearchCase::CaseSensitive) &&
+            Parameters.Equals(Other.Parameters, ESearchCase::CaseSensitive);
+    }
+
+    friend uint32 GetTypeHash(const FCompletionSpelling& Key)
+    {
+        return HashCombineFast(GetTypeHash(Key.Name), GetTypeHash(Key.Parameters));
+    }
+};
+
+// Only the old text-widget protocol encoded argument roles in the label.
+FCppCompletionEntry ImportLegacyHint(const FCppCompletionHintsV1::FEntry& Hint)
+{
+    using EKind = FCppCompletionEntry::EKind;
+    FCppCompletionEntry Entry{Hint.Name, Hint.Parameters.IsEmpty() ? EKind::Type : EKind::Macro,
+        Hint.Parameters, Hint.Header};
+    if (Hint.Parameters.StartsWith(TEXT("(")) && Hint.Parameters.EndsWith(TEXT(")")))
+    {
+        TArray<FString> Params;
+        Hint.Parameters.Mid(1, Hint.Parameters.Len() - 2).ParseIntoArray(Params, TEXT(","), false);
+        Entry.TypeArgument = Params.IndexOfByPredicate([](const FString& Value)
+        {
+            const FStringView Param = FStringView(Value).TrimStartAndEnd();
+            for (TCHAR C : Param) if (!FChar::IsAlnum(C) && C != '_') return false;
+            return Param.EndsWith(TEXT("Type"), ESearchCase::CaseSensitive);
+        });
+    }
+    return Entry;
+}
+
+void CollectHostHints(TConstArrayView<FCppCompletionEntry> Entries, const SMultiLineEditableText& Input,
+    const FCppSyntaxMarshaller& Syntax, FStringView Before, int32 Start,
+    TArray<FCliceCompletion>& Out, bool& bTypeArgument)
+{
+    using EKind = FCppCompletionEntry::EKind;
+    bTypeArgument = false;
+    if (Entries.IsEmpty() || Start < 0 || Start > Before.Len()) return;
     const FStringView Prefix = Before.Mid(Start);
     const FStringView Left = Before.Left(Start).TrimStartAndEnd();
-    if (Left.StartsWith(TEXT("#")) || Left.EndsWith(TEXT(".")) || Left.EndsWith(TEXT("->")) ||
-        Left.EndsWith(TEXT("::")) || !Syntax.IsCode(Input.GetCursorLocation().GetLineIndex(), Before)) return;
-    for (const auto& Hint : Hints->Entries)
+    if (Left.StartsWith(TEXT("#")) || Left.EndsWith(TEXT(".")) ||
+        Left.EndsWith(TEXT("->")) || Left.EndsWith(TEXT("::"))) return;
+    const bool bType = CppCompletion::IsTypeArgument(Left, Entries);
+    if ((!bType && Prefix.Len() < 2) || !Syntax.IsCode(Input.GetCursorLocation().GetLineIndex(), Before)) return;
+    bTypeArgument = bType;
+    for (const auto& Hint : Entries)
     {
-        const bool bCall = !Hint.Parameters.IsEmpty();
-        if ((!bCall && Prefix.Len() < 3) || !FStringView(Hint.Name).StartsWith(Prefix, ESearchCase::IgnoreCase)) continue;
+        const bool bCall = Hint.Kind == EKind::Macro || Hint.Kind == EKind::Function;
+        if ((bType && Hint.Kind != EKind::Type) || (!bType && Hint.Kind == EKind::Type && Prefix.Len() < 3) ||
+            !FStringView(Hint.Name).StartsWith(Prefix, ESearchCase::IgnoreCase)) continue;
         FCliceCompletion& Row = Out.AddDefaulted_GetRef();
         Row.Label = Hint.Name;
         Row.InsertText = bCall ? Hint.Name + TEXT("()") : Hint.Name;
         Row.Parameters = Hint.Parameters;
         Row.Description = Hint.Header;
-        Row.Kind = bCall ? HostMacroKind : 7;
-    }
-}
-
-// Fuzzy matches can outrank a fully typed setter (e.g. AutoWrapText
-// before Text). Keep all overloads and the server's other rows in order.
-void PreferExactMember(FStringView Before, int32 PrefixLength, TArray<TSharedPtr<FCliceCompletion>>& Rows)
-{
-    if (Rows.Num() < 2 || PrefixLength <= 0 || PrefixLength >= Before.Len()) return;
-    const FStringView Left = Before.LeftChop(PrefixLength).TrimEnd();
-    if (!Left.EndsWith(TEXT(".")) && !Left.EndsWith(TEXT("->"))) return;
-    const FStringView Name = Before.Right(PrefixLength);
-    const int32 Match = Rows.IndexOfByPredicate([Name](const TSharedPtr<FCliceCompletion>& Item)
-    {
-        return FStringView(Item->Label).Equals(Name, ESearchCase::CaseSensitive);
-    });
-    if (Match > 0)
-    {
-        auto Exact = MoveTemp(Rows[Match]);
-        Rows.RemoveAt(Match, 1, EAllowShrinking::No);
-        Rows.Insert(MoveTemp(Exact), 0);
+        switch (Hint.Kind)
+        {
+        case EKind::Macro: Row.Kind = CppCompletion::HostMacroKind; break;
+        case EKind::Function: Row.Kind = 3; break;
+        case EKind::Type: Row.Kind = 7; break;
+        case EKind::Identifier: Row.Kind = 6; break;
+        }
     }
 }
 
@@ -703,7 +732,52 @@ struct SCppEditor::FState
     TSharedPtr<SCppEditorViewport> Viewport;
     TArray<TSharedPtr<FCliceDiagnostic>> Diagnostics;
     TArray<TSharedPtr<FCliceCompletion>> Completions;
+    // Owned by this editor, independent of documents and shared clice sessions.
+    TArray<FCppCompletionEntry> Vocabulary;
+    bool bVocabularySet = false;
+
+    void ReplaceVocabulary(TConstArrayView<FCppCompletionEntry> Entries)
+    {
+        bVocabularySet = true;
+        Vocabulary.Reset(Entries.Num());
+        TSet<FCompletionSpelling> Seen;
+        Seen.Reserve(Entries.Num());
+        for (const auto& Entry : Entries)
+        {
+            if (Entry.Name.IsEmpty()) continue;
+            bool bDuplicate = false;
+            Seen.Add(FCompletionSpelling{Entry.Name, Entry.Parameters, Entry.Kind}, &bDuplicate);
+            if (!bDuplicate) Vocabulary.Add(Entry);
+        }
+    }
+
+    const TArray<FCppCompletionEntry>& GetVocabulary(const SMultiLineEditableText& Input)
+    {
+        if (!bVocabularySet)
+        {
+            if (auto Hints = Input.GetMetaData<FCppCompletionHintsV1>())
+            {
+                for (const auto& Hint : Hints->Entries) Vocabulary.Add(ImportLegacyHint(Hint));
+                bVocabularySet = true;
+            }
+        }
+        return Vocabulary;
+    }
+
     TArray<FCliceCompletion> HostHints;
+    bool bTypeArgument = false;
+    bool bUserPickedCompletion = false;
+    int32 GatherHints(SMultiLineEditableText& Input)
+    {
+        FString Line;
+        Input.GetCurrentTextLine(Line);
+        const FStringView Before = FStringView(Line).Left(Input.GetCursorLocation().GetOffset());
+        int32 Start = Before.Len();
+        while (Start > 0 && (FChar::IsAlnum(Before[Start-1]) || Before[Start-1] == '_')) --Start;
+        HostHints.Reset();
+        CollectHostHints(GetVocabulary(Input), Input, *SyntaxMarshaller, Before, Start, HostHints, bTypeArgument);
+        return Before.Len() - Start;
+    }
     TOptional<FTextLocation> CompletionLocation;
     TOptional<FAutomaticCompletion> AutomaticCompletion;
     bool bExplicitCompletion = false;
@@ -852,6 +926,13 @@ void SCppEditor::ActivateFragment(bool bFocus)
 
 void SCppEditor::Construct(const FArguments& InArgs)
 {
+    auto Vocabulary = MakeShared<FCppCompletionVocabularyV1>();
+    Vocabulary->Replace.BindSPLambda(this, [this](TConstArrayView<FCppCompletionEntry> Entries)
+    {
+        ClearCompletions();
+        State->ReplaceVocabulary(Entries);
+    });
+    AddMetadata(Vocabulary);
     State->Host = InArgs._Host;
     State->Fragment = InArgs._Fragment;
     check(!State->Fragment || State->Host);
@@ -1033,6 +1114,8 @@ TSharedRef<SWidget> SCppEditor::BuildCodeArea()
     Text->BindHistoryMenu();
     Text->Syntax = Marshaller;
     CppSyntax::FHighlightSettings::OnStylesChanged().AddSP(Text, &SCppCodeText::RefreshHighlighting);
+    // An older host may have supplied its hints before the first keystroke.
+    if (CodeText) State->GetVocabulary(*CodeText);
     CodeText = Text;
     auto LayoutInfo = MakeShared<FCppCompletionLayoutV1>();
     LayoutInfo->Layout = ViewLayout->Get();
@@ -1807,6 +1890,7 @@ FReply SCppEditor::OnCodeKeyDown(const FGeometry& Geometry, const FKeyEvent& Eve
     {
         if (Key == EKeys::Up || Key == EKeys::Down || Key == EKeys::PageUp || Key == EKeys::PageDown)
         {
+            State->bUserPickedCompletion = true;
             State->bExplicitCompletion = true;
             const int32 Step = Key == EKeys::PageUp || Key == EKeys::PageDown ? CppCompletionPopup::VisibleRows : 1;
             State->SelectedCompletion = FMath::Clamp(State->SelectedCompletion + (Key == EKeys::Up || Key == EKeys::PageUp ? -Step : Step),
@@ -2070,6 +2154,19 @@ void SCppEditor::OnCharacterTyped(TCHAR Character)
             return;
         }
     }
+    // The host already knows these spellings. Tab must work on the same
+    // frame as the last character, even during the server debounce.
+    if (TriggerCharacter.IsEmpty() && CodeText->HasKeyboardFocus() &&
+        !State->GetVocabulary(*CodeText).IsEmpty() && CodeText->GetSelectedText().IsEmpty())
+    {
+        State->PrefixLength = State->GatherHints(*CodeText);
+        if (!State->HostHints.IsEmpty())
+        {
+            State->CompletionLocation = CodeText->GetCursorLocation();
+            State->bExplicitCompletion = false;
+            OnCompletions({});
+        }
+    }
     const bool bMemberAccess = Character == '.' || Character == '>' || Character == ':';
     State->AutomaticCompletion = FAutomaticCompletion{ CodeText->GetCursorLocation(),
         bMemberAccess ? 0. : FPlatformTime::Seconds() + IdentifierDelaySeconds, MoveTemp(TriggerCharacter) };
@@ -2081,66 +2178,41 @@ void SCppEditor::RequestCompletion(ECliceCompletionTrigger Trigger, const FStrin
     {
         return;
     }
-    ClearCompletions();
-    FlushChanges();
     const FTextLocation Location = CodeText->GetCursorLocation();
+    const bool bKeepHints = !bExplicit && !State->HostHints.IsEmpty() && State->CompletionLocation.IsSet() &&
+        State->CompletionLocation.GetValue() == Location;
+    if (!bKeepHints) ClearCompletions();
+    FlushChanges();
     if (State->Service().RequestCompletion(Location.GetLineIndex() + State->HiddenLines, Location.GetOffset(), Trigger, TriggerCharacter))
     {
+        if (bKeepHints) return;
         State->CompletionLocation = Location;
         State->bExplicitCompletion = bExplicit;
-        FString Line;
-        CodeText->GetCurrentTextLine(Line);
-        int32 Start = FMath::Min(Location.GetOffset(), Line.Len());
-        while (Start > 0 && (FChar::IsAlnum(Line[Start-1]) || Line[Start-1] == '_')) --Start;
-        State->PrefixLength = Location.GetOffset() - Start;
-        CollectHostHints(*CodeText, *State->SyntaxMarshaller, FStringView(Line).Left(Location.GetOffset()), Start, State->HostHints);
+        State->PrefixLength = State->GatherHints(*CodeText);
         if (!State->HostHints.IsEmpty()) OnCompletions({});
     }
 }
 
 void SCppEditor::OnCompletions(const TArray<FCliceCompletion>& Completions)
 {
-    if (!State->CompletionLocation.IsSet() || !CodeText->HasKeyboardFocus() || !CodeText->GetSelectedText().IsEmpty()
+    // Until the edit is sent, a non-empty reply refers to the previous text.
+    if (State->bSendingDocumentChange || (State->PendingChangeTime.IsSet() && !Completions.IsEmpty()) ||
+        !State->CompletionLocation.IsSet() || !CodeText->HasKeyboardFocus() || !CodeText->GetSelectedText().IsEmpty()
         || !(CodeText->GetCursorLocation() == State->CompletionLocation.GetValue()))
     {
         return;
     }
 
-    // Keep the fast rows in place when the asynchronous reply arrives.
-    // Preserve a keyboard selection and prefer the server's precise edit
-    // for the same spelling, without collapsing unrelated overloads.
-    const int32 Selected = State->SelectedCompletion;
+    // The first local row is provisional. Only an explicit user choice
+    // should follow a candidate when the asynchronous reply changes its rank.
+    const auto Picked = State->bUserPickedCompletion && State->Completions.IsValidIndex(State->SelectedCompletion)
+        ? State->Completions[State->SelectedCompletion] : TSharedPtr<FCliceCompletion>();
+    FString Line;
+    CodeText->GetCurrentTextLine(Line);
+    const FStringView Prefix = FStringView(Line).Left(CodeText->GetCursorLocation().GetOffset()).Right(State->PrefixLength);
     CompletionList->ClearSelection();
-    State->Completions.Reset(State->HostHints.Num() + Completions.Num());
-    for (const FCliceCompletion& Hint : State->HostHints)
-        State->Completions.Add(MakeShared<FCliceCompletion>(Hint));
-    for (const FCliceCompletion& Completion : Completions)
-    {
-        const int32 Match = State->HostHints.IndexOfByPredicate([&Completion](const FCliceCompletion& Hint)
-        {
-            return Hint.Label.Equals(Completion.Label, ESearchCase::CaseSensitive) &&
-                Hint.InsertText.Equals(Completion.InsertText, ESearchCase::CaseSensitive);
-        });
-        if (Match != INDEX_NONE)
-        {
-            auto& Row = *State->Completions[Match];
-            Row = Completion;
-            const auto& Hint = State->HostHints[Match];
-            if (Hint.Kind == HostMacroKind) Row.Kind = HostMacroKind;
-            if (Row.Description.IsEmpty()) Row.Description = Hint.Description;
-            if (Row.Parameters.IsEmpty()) Row.Parameters = Hint.Parameters;
-            continue;
-        }
-        State->Completions.Add(MakeShared<FCliceCompletion>(Completion));
-    }
-    if (State->HostHints.IsEmpty() && State->PrefixLength > 0)
-    {
-        FString Line;
-        CodeText->GetCurrentTextLine(Line);
-        PreferExactMember(FStringView(Line).Left(CodeText->GetCursorLocation().GetOffset()),
-            State->PrefixLength, State->Completions);
-    }
-    State->SelectedCompletion = State->HostHints.IsValidIndex(Selected) ? Selected : 0;
+    State->SelectedCompletion = CppCompletion::MergeAndRank(Prefix, State->bTypeArgument, State->HostHints,
+        Completions, Picked, State->Completions);
     CompletionList->RequestListRefresh();
     if (!State->Completions.IsEmpty())
     {
@@ -2170,6 +2242,7 @@ void SCppEditor::ClearCompletions()
     State->AutomaticCompletion.Reset();
     State->CompletionLocation.Reset();
     State->HostHints.Reset();
+    State->bUserPickedCompletion = false;
     State->SelectedCompletion = 0;
     if (!State->Completions.IsEmpty())
     {
@@ -2421,7 +2494,7 @@ TSharedRef<ITableRow> SCppEditor::GenerateCompletionRow(TSharedPtr<FCliceComplet
     FLinearColor Accent(.42f,.77f,1.f);
     switch (Item->Kind)
     {
-    case HostMacroKind: Kind = TEXT("MACRO"); break;
+    case CppCompletion::HostMacroKind: Kind = TEXT("MACRO"); break;
     case 2: case 3: case 4: Kind = TEXT("FUNC"); break;
     case 5: case 6: case 10: case 20: case 21:
         Kind = TEXT("VAR"); Accent = FLinearColor(.43f,.87f,.66f); break;
@@ -2431,7 +2504,7 @@ TSharedRef<ITableRow> SCppEditor::GenerateCompletionRow(TSharedPtr<FCliceComplet
     case 14: Kind = TEXT("KEY"); break;
     default: Kind = TEXT("C++"); break;
     }
-    const FString Description = Item->Kind == HostMacroKind ? FPaths::GetCleanFilename(Item->Description) :
+    const FString Description = Item->Kind == CppCompletion::HostMacroKind ? FPaths::GetCleanFilename(Item->Description) :
         Item->Description.IsEmpty() ? Item->Detail : Item->Description;
     FString Tip = Item->Label + Item->Parameters;
     if (!Item->Description.IsEmpty()) Tip += TEXT("   ") + Item->Description;

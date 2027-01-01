@@ -428,7 +428,7 @@ void FCppLexer::ReadLine(FStringView Line, FTokens& Tokens, bool bAtCaret)
 class FCppLexicalCache
 {
 public:
-    int32 Update(const FString& Source, const TArray<FTextRange>& Ranges);
+    int32 Update(const FString& Source, const TArray<FTextRange>& Ranges, FTextRange* ChangedLines = nullptr);
     bool IsCode(int32 Line, FStringView BeforeCaret) const
     {
         if (Line < 0 || Line > Lines.Num()) return false;
@@ -451,7 +451,7 @@ private:
     TArray<FLexicalLine> Lines;
 };
 
-int32 FCppLexicalCache::Update(const FString& Source, const TArray<FTextRange>& Ranges)
+int32 FCppLexicalCache::Update(const FString& Source, const TArray<FTextRange>& Ranges, FTextRange* ChangedLines)
 {
     const int32 OldCount = Lines.Num();
     const int32 NewCount = Ranges.Num();
@@ -521,6 +521,10 @@ int32 FCppLexicalCache::Update(const FString& Source, const TArray<FTextRange>& 
         OldSuffixIncoming = Lines[Index].OutgoingState;
         RelexLine(Index);
     }
+    // Preserve a full pass on line splits/joins, where Slate can replace
+    // adjacent runs even if their text still matches the old suffix.
+    if (ChangedLines && OldCount == NewCount && Relexed > 0)
+        *ChangedLines = FTextRange(Prefix, Prefix + Relexed);
     PreviousSource = Source;
     PreviousRanges = Ranges;
     return Relexed;
@@ -755,13 +759,13 @@ bool FCppSyntaxMarshaller::SetSemanticTokens(const TArray<FCliceSemanticToken>& 
     return true;
 }
 
-void FCppSyntaxMarshaller::RemapSemanticTokens(const FString& SourceString)
+bool FCppSyntaxMarshaller::RemapSemanticTokens(const FString& SourceString)
 {
     using namespace CppSyntax;
 
     if (SemanticTokens.IsEmpty() || IsSameSource(SourceString, SemanticSource))
     {
-        return;
+        return false;
     }
 
     FString NewSource = SourceString;
@@ -827,6 +831,7 @@ void FCppSyntaxMarshaller::RemapSemanticTokens(const FString& SourceString)
     SemanticTokens.RemoveAll([](const FStyledSemanticToken& Token) { return Token.Length <= 0; });
     SemanticSource = SemanticTokens.IsEmpty() ? FString() : MoveTemp(NewSource);
     bRemappedSemanticTokens = true;
+    return bChangedDirective;
 }
 
 bool FCppSyntaxMarshaller::IsCode(int32 Line, FStringView BeforeCaret) const
@@ -841,7 +846,6 @@ void FCppSyntaxMarshaller::SetText(const FString& SourceString, FTextLayout& Tar
 
 void FCppSyntaxMarshaller::RefreshStyles(const FString& Source, FTextLayout& Layout)
 {
-    ClearDirty();
     BuildStyles(Source, Layout, true);
 }
 
@@ -849,7 +853,9 @@ void FCppSyntaxMarshaller::BuildStyles(const FString& SourceString, FTextLayout&
 {
     using namespace CppSyntax;
 
-    RemapSemanticTokens(SourceString);
+    const bool bDirectiveChanged = RemapSemanticTokens(SourceString);
+    const bool bLocalPatch = bPatch && !IsDirty() && !bHadReflection && !bDirectiveChanged;
+    if (bPatch) ClearDirty();
     const FTextBlockStyle& DefaultStyle = static_cast<FSlateTextLayout&>(TargetTextLayout).GetDefaultTextStyle();
     TArray<FTextBlockStyle, TInlineAllocator<StyleCount>> Styles;
     const FHighlightSettings& Settings = FHighlightSettings::Get();
@@ -873,13 +879,24 @@ void FCppSyntaxMarshaller::BuildStyles(const FString& SourceString, FTextLayout&
     }
     // Cloning or splitting a Slate run preserves its name. Compare against the actual
     // runs (including edits made by paste, selection replacement or an IME).
-    TArray<FString, TInlineAllocator<StyleCount>> Names;
-    for (int32 Index = 0; Index < Styles.Num(); ++Index)
-        Names.Add(FString::Printf(TEXT("cpp.%d"), Index));
-    LexicalCache->Update(SourceString, LineRanges);
+    static const auto Names = []
+    {
+        TArray<FString> Result;
+        Result.Reserve(StyleCount);
+        for (int32 Index = 0; Index < StyleCount; ++Index)
+            Result.Add(FString::Printf(TEXT("cpp.%d"), Index));
+        return Result;
+    }();
+    FTextRange DirtyLines(0, LineRanges.Num());
+    LexicalCache->Update(SourceString, LineRanges, bLocalPatch ? &DirtyLines : nullptr);
     TArray<FTextRange> ReflectionRanges;
     TArray<FCppReflectionInvocation> Invocations;
-    FindReflectionSyntaxRanges(SourceString, ReflectionRanges, Invocations);
+    // Reflection arguments may span unrelated lines. In their presence
+    // a full pass also handles changes to parentheses before a specifier.
+    if (FCString::Strchr(*SourceString, TEXT('U')))
+        FindReflectionSyntaxRanges(SourceString, ReflectionRanges, Invocations);
+    bHadReflection = !Invocations.IsEmpty();
+    if (bHadReflection) DirtyLines = FTextRange(0, LineRanges.Num());
 
     FTokens Tokens;
     FTokens Overlay;
@@ -887,6 +904,8 @@ void FCppSyntaxMarshaller::BuildStyles(const FString& SourceString, FTextLayout&
     FTokens Inactive;
     TArray<FTextRange> ActiveArguments;
     int32 SemanticIndex = 0;
+    while (SemanticIndex < SemanticTokens.Num() && SemanticTokens[SemanticIndex].Line < DirtyLines.BeginIndex)
+        ++SemanticIndex;
     int32 ReflectionIndex = 0;
     int32 MacroIndex = 0;
     int32 ArgumentIndex = 0;
@@ -895,7 +914,7 @@ void FCppSyntaxMarshaller::BuildStyles(const FString& SourceString, FTextLayout&
     // A large paste or a new block comment can change thousands of runs.
     // Bound per-run edits, letting Slate do one bulk refresh on the next tick.
     int32 RunsRemaining = 96;
-    for (int32 LineIndex = 0; LineIndex < LineRanges.Num(); ++LineIndex)
+    for (int32 LineIndex = DirtyLines.BeginIndex; LineIndex < DirtyLines.EndIndex; ++LineIndex)
     {
         const FTextRange& LineRange = LineRanges[LineIndex];
         const FStringView Text = FStringView(SourceString).Mid(LineRange.BeginIndex, LineRange.Len());

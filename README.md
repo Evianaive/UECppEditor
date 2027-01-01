@@ -130,11 +130,21 @@ if ($LASTEXITCODE -eq 0) {
 
 两个宿主都接受 `-Workspace="..."`、`-Clice="..."` 和 `-File="..."`。传入 clice 路径会在控件打开时连接服务器。普通文件打开和保存可以独立使用。
 
+宿主可以通过 `IHostedCppEditor::SetCompletionVocabulary` [注入本地词条](#注入本地补全词条)。切换缓冲区后词表仍然有效。语言服务就绪时，输入 `SNe` 或 `SNew(SB` 就能用 Tab 接受本地候选。可以用 Ctrl+Space 手动查询更多候选。
+
+### 补全排序
+
+本地与 clice 候选使用[同一套排序逻辑](Source/CppEditorSlate/Private/CppCompletionRanking.cpp)。完整拼写排在前缀匹配之前，同级优先区分大小写的匹配。前缀相同时，类型参数位置优先考虑类型，然后比较剩余字符数。相同条件保持原有顺序，模糊匹配保留服务端的相对顺序。默认首项可以随新结果改变，用方向键选中的候选会随该项移动。
+
+例如，输入 `SNe` 可以匹配 `SNew`。如果项目中恰好有名为 `SNe` 的符号，语言服务返回该符号后，它会排在 `SNew` 前面。`UPROPERTY` 等反射宏的高亮识别独立于排序，排序只处理已有候选。
+
+类型参数位置由词条的 `TypeArgument` 指定，不解析签名显示文本。仅旧版输入框元数据中的 `WidgetType` 等占位符会走兼容推断。参数定位适用于同一行的简单调用，普通参数和限定名称仍按通用匹配处理。
+
 ### C++ 高亮
 
 打开文件就会着色关键字、注释、字面量和预处理指令。clice 返回语义信息后，可区分全局变量、局部变量和参数，区分普通成员、静态成员和函数，以及类型别名、枚举项、模板参数、宏参数、重载运算符等类别。`UCLASS`、`UFUNCTION`、`UPROPERTY` 等反射宏中的说明符有独立颜色。clice 分析尚未完成时，编辑区继续显示本地语法高亮。 [clice 的 C++ token 分类](https://docs.clice.io/clice/features/semantic-tokens)
 
-编辑时会复用未改动行的词法结果。跨行注释、原始字符串或预处理续行改变上下文时，会继续扫描受影响的行，直到词法状态恢复一致。未受影响的语义颜色会在后台分析期间保留。
+编辑时会复用未改动行的词法结果。普通单行输入只更新受影响行的样式，遇到跨行反射参数、行数变化或新的语义结果时会重新核对全文。跨行注释、原始字符串或预处理续行改变上下文时，会继续扫描受影响的行，直到词法状态恢复一致。未受影响的语义颜色会在后台分析期间保留。
 
 本地语法颜色随输入更新。连接 clice 后，编辑器会合并短时间内的修改，文本同步后就会请求语义颜色。错误诊断单独等待输入暂停。首次打开包含大型头文件的代码时，clice 可能需要先建立预编译头，参数、成员等语义颜色会稍后出现。
 
@@ -241,6 +251,25 @@ SNew(SCppEditor)
 5. 宿主通过 `HiddenPrefix` 返回折叠的文件前缀，并实现 `ExpandIncludes`。`OnTextChanged` 传回可见正文，宿主负责拼回前缀。跨文件定位、诊断、语义标记和额外文本编辑都采用原文件的行号。
 
 正文的新增快捷键先交给宿主的 `OnKeyDown`。宿主返回 `Handled` 可沿用自己的绑定和查找界面，返回 `Unhandled` 可使用控件的默认操作。行编辑、撤销、查找与替换均可独立使用，无需启动语言服务。片段编辑只作用于可见正文。
+
+### 注入本地补全词条
+
+文件编辑器和片段编辑器都实现了 [IHostedCppEditor](Source/CppEditorSlate/Public/CppEditorHost.h)。在 Slate 线程上创建编辑器实例后调用一次。以下示例的 `Editor` 是 `IHostedCppEditor&`。
+
+```cpp
+using EKind = FCppCompletionEntry::EKind;
+const TArray<FCppCompletionEntry> Words{
+    {TEXT("MakePanel"), EKind::Macro, TEXT("(Owner, Child)"), TEXT("UI/Panel.h"), 1},
+    {TEXT("SExamplePanel"), EKind::Type, {}, TEXT("UI/ExamplePanel.h")},
+    {TEXT("FindPanel"), EKind::Function, TEXT("(Name)"), TEXT("UI/Panel.h")},
+    {TEXT("PanelOwner"), EKind::Identifier, {}, {}}
+};
+const bool bSupported = Editor.SetCompletionVocabulary(Words);
+```
+
+每次调用都替换当前实例的完整词表。编辑器同步复制条目、合并重复项，在切页后继续使用。传入 `Editor.SetCompletionVocabulary({})` 可以清空词表并取消旧候选。不会改变其他实例。旧版提供方缺少该能力时返回 `false`，宿主可继续使用旧的 `FCppCompletionHintsV1`。`Hosted.v1` 和 `Fragment.v1` 的虚表未改动。
+
+宏和函数补全时可插入括号。`Parameters` 用于显示，`Header` 提供头文件提示，实际写入头文件由宿主处理。可选的 `TypeArgument` 是从零开始的类型参数位置，默认 `INDEX_NONE`。例如上面的 `MakePanel(Owner, SE` 能在第二个参数中匹配类型短前缀。注入不提供置顶规则，也不修改 clice 的索引。沿用现有的语言服务就绪条件，以便启动期间宿主可继续提供自己的回退提示。
 
 ## 当前验证
 
